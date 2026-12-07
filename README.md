@@ -6,6 +6,21 @@ ExitReality answers one question with live data: if you sell $1,000 / $10,000 / 
 
 Built for the **CoinGecko × Superteam Long Tail hackathon** (Analytics, Data & Media track).
 
+- **Live Production App:** https://exitreality.vercel.app/
+- **Public Repository:** https://github.com/chrisdelon666/exitreality
+
+## Preview & Live Screenshots
+
+![ExitReality Live Demo Preview](docs/media/exitreality-demo-preview.gif)
+
+| Live Token Forensics Dashboard (`/`) | Exit Simulation & Verified Ladder |
+|---|---|
+| ![Dashboard Hero](docs/media/01-dashboard-hero.png) | ![Exit Simulation and Ladder](docs/media/02-exit-simulation-ladder.png) |
+
+| Cross-Token Comparison (`STONK / BONK / JUP`) | Read-Only Public Wallet Exit Analysis |
+|---|---|
+| ![Cross-Token Comparison](docs/media/03-cross-token-comparison.png) | ![Wallet Exit Analysis](docs/media/04-wallet-exit-analysis.png) |
+
 ## Live demo (local)
 
 ```bash
@@ -135,4 +150,4 @@ Base URLs: Demo `https://api.coingecko.com/api/v3` with `x-cg-demo-api-key`; Pro
 - CoinGecko API data is core to the product and is attributed with a linked **“Data by CoinGecko API”** on the dashboard, comparison section, report, embed card, and exported research brief.
 - The project uses Solana: onchain token/pool/trade data and Solana wallet holdings are central; the payout unit is USDC. No transaction is executed by the app.
 - No API keys are committed; `.env.example` ships without a key.
-- This repository is a **local release candidate**. It has not been deployed or submitted; hosting selection (including Vercel Hobby) is a separate decision. No paid services are required for the measured local runtime.
+- **Live public deployment:** https://exitreality.vercel.app/ (Vercel Hobby, `$0`, Fluid Compute enabled, zero payment card, zero mock data). No paid services are required for the deployed runtime.
