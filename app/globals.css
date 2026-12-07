@@ -1,0 +1,108 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  background: #070b12;
+  color: #e6edf3;
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.card {
+  background: linear-gradient(180deg, #0e1622 0%, #0b111c 100%);
+  border: 1px solid #1c2a3d;
+  border-radius: 16px;
+}
+
+.card-hover:hover {
+  border-color: #2b3f58;
+}
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  border-radius: 10px;
+  padding: 0.55rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  border: 1px solid #2b3f58;
+  background: #12203a;
+  color: #e6edf3;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+.btn:hover {
+  background: #1a2c4a;
+}
+.btn-primary {
+  background: #10b981;
+  border-color: #10b981;
+  color: #04150e;
+}
+.btn-primary:hover {
+  background: #34d399;
+}
+.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.input {
+  width: 100%;
+  min-height: 44px;
+  border-radius: 10px;
+  border: 1px solid #2b3f58;
+  background: #0a1220;
+  color: #e6edf3;
+  padding: 0.6rem 0.8rem;
+  font-size: 0.95rem;
+  outline: none;
+}
+.input:focus {
+  border-color: #10b981;
+}
+
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: #14202f;
+  border-radius: 8px;
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.06), transparent);
+  animation: shimmer 1.4s infinite;
+}
+@keyframes shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
+@media print {
+  body { background: #fff; color: #111; }
+  .no-print { display: none !important; }
+  .card { background: #fff; border-color: #ddd; color: #111; }
+  /* Printable report contrast: light slate text must not print as faint grey. */
+  .card .text-slate-300,
+  .card .text-slate-400,
+  .card .text-slate-500 { color: #374151 !important; }
+  .card .text-slate-200 { color: #111827 !important; }
+  .card a { color: #1d4ed8 !important; }
+  .card table { color: #111827; }
+  .card th, .card td { border-color: #d1d5db !important; }
+}

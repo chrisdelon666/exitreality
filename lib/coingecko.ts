@@ -1,0 +1,330 @@
+// CoinGecko Onchain API — SERVER ONLY. Supports Demo and Pro keys via
+// COINGECKO_API_PLAN/COINGECKO_API_BASE. The key is read from
+// process.env.COINGECKO_API_KEY inside Route Handlers and is never sent to
+// the client, never logged, never put in a response body.
+import { rawPoolAddress } from "./tokens";
+
+const CG_PLAN = (process.env.COINGECKO_API_PLAN || "pro").toLowerCase();
+const CG_BASE =
+  process.env.COINGECKO_API_BASE ||
+  (CG_PLAN === "demo" ? "https://api.coingecko.com/api/v3" : "https://pro-api.coingecko.com/api/v3");
+const CG_KEY_HEADER = CG_PLAN === "demo" ? "x-cg-demo-api-key" : "x-cg-pro-api-key";
+
+export class UpstreamError extends Error {
+  status: number;
+  source: string;
+  constructor(source: string, status: number, message: string) {
+    super(message);
+    this.source = source;
+    this.status = status;
+  }
+}
+
+function cgKey(): string {
+  const k = process.env.COINGECKO_API_KEY;
+  if (!k) throw new UpstreamError("coingecko", 500, "CoinGecko API is not configured on the server");
+  return k;
+}
+
+export function coingeckoPlanInfo(): {
+  plan: "demo" | "pro";
+  batchLimit: number;
+  holdersAvailable: boolean;
+} {
+  return {
+    plan: CG_PLAN === "demo" ? "demo" : "pro",
+    batchLimit: CG_PLAN === "demo" ? 30 : 50,
+    // top_holders is an Analyst+ endpoint (documented max 40 for Solana).
+    holdersAvailable: CG_PLAN !== "demo",
+  };
+}
+
+async function cgFetch(path: string): Promise<{ status: number; json: any }> {
+  let res: Response;
+  try {
+    res = await fetch(`${CG_BASE}${path}`, {
+      headers: { [CG_KEY_HEADER]: cgKey(), accept: "application/json" },
+      // Next.js fetch cache disabled: we run our own 60s cache in the routes.
+      cache: "no-store",
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch (e) {
+    if (e instanceof Error && (e.name === "TimeoutError" || e.name === "AbortError")) {
+      throw new UpstreamError("coingecko", 504, "CoinGecko request timed out");
+    }
+    throw new UpstreamError("coingecko", 503, `CoinGecko network error: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const json = await res.json().catch(() => null);
+  return { status: res.status, json };
+}
+
+export interface CgToken {
+  name: string | null;
+  symbol: string | null;
+  priceUsd: number | null;
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+  totalSupply: string | null;
+  decimals: number | null;
+  volume24hUsd: number | null;
+  priceChange24hPct: number | null;
+}
+
+export interface CgPool {
+  id: string;
+  address: string;
+  name: string;
+  dex: string | null;
+  reserveUsd: number | null;
+  volume24hUsd: number | null;
+  priceChange24hPct: number | null;
+  poolCreatedAt: string | null;
+  lockedLiquidityPct: number | null;
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+  txns24h: { buys: number; sells: number; buyers: number; sellers: number } | null;
+}
+
+export interface CgTrade {
+  kind: "buy" | "sell" | string;
+  blockTimestamp: string | null;
+  txHash: string | null;
+  fromAddress: string | null;
+  volumeUsd: number | null;
+  priceUsd: number | null;
+}
+
+export interface CgOhlcvPoint {
+  t: number;
+  o: number;
+  h: number;
+  l: number;
+  c: number;
+  v: number;
+}
+
+function num(v: unknown): number | null {
+  if (v === null || v === undefined || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** NOTE: the /info variant returns price_usd null — use the plain token
+ *  endpoint (verified live 2026-12-07). */
+export async function cgGetToken(mint: string): Promise<CgToken> {
+  const { status, json } = await cgFetch(`/onchain/networks/solana/tokens/${mint}`);
+  if (status !== 200 || !json?.data?.attributes)
+    throw new UpstreamError("coingecko", status, `token lookup failed (HTTP ${status})`);
+  const a = json.data.attributes;
+  return {
+    name: a.name ?? null,
+    symbol: a.symbol ?? null,
+    priceUsd: num(a.price_usd),
+    fdvUsd: num(a.fdv_usd),
+    marketCapUsd: num(a.market_cap_usd),
+    totalSupply: a.total_supply != null ? String(a.total_supply) : null,
+    decimals: a.decimals != null ? Number(a.decimals) : null,
+    volume24hUsd: num(a.volume_usd?.h24),
+    priceChange24hPct: num(a.price_change_percentage?.h24),
+  };
+}
+
+export interface CgBatchToken {
+  mint: string;
+  symbol: string | null;
+  name: string | null;
+  decimals: number | null;
+  priceUsd: number | null;
+}
+
+/**
+ * Batch token metadata + price. Official endpoint:
+ * GET /onchain/networks/{network}/tokens/multi/{addresses}
+ * (`tokens/data` in the docs). Supports 30 addresses on Demo and 50 on
+ * Analyst/Pro; addresses not found are omitted by the API. Chunking keeps
+ * each request within the documented plan limit and surfaces the exact
+ * upstream HTTP status on failure — callers must not turn a 429/5xx into a
+ * permanent "unpriced" result.
+ */
+export async function cgGetTokensMulti(mints: string[]): Promise<CgBatchToken[]> {
+  const unique = [...new Set(mints)];
+  if (unique.length === 0) return [];
+  const limit = coingeckoPlanInfo().batchLimit;
+  const out: CgBatchToken[] = [];
+  for (let i = 0; i < unique.length; i += limit) {
+    const chunk = unique.slice(i, i + limit);
+    const { status, json } = await cgFetch(
+      `/onchain/networks/solana/tokens/multi/${chunk.join(",")}`
+    );
+    if (status !== 200 || !Array.isArray(json?.data))
+      throw new UpstreamError("coingecko", status, `batch token lookup failed (HTTP ${status})`);
+    for (const row of json.data) {
+      const a = row?.attributes;
+      if (!a?.address) continue;
+      out.push({
+        mint: String(a.address),
+        symbol: a.symbol != null ? String(a.symbol) : null,
+        name: a.name != null ? String(a.name) : null,
+        decimals: a.decimals != null ? Number(a.decimals) : null,
+        priceUsd: num(a.price_usd),
+      });
+    }
+  }
+  return out;
+}
+
+export async function cgGetTokenPools(mint: string): Promise<CgPool[]> {
+  const { status, json } = await cgFetch(`/onchain/networks/solana/tokens/${mint}/pools?page=1`);
+  if (status !== 200 || !Array.isArray(json?.data))
+    throw new UpstreamError("coingecko", status, `pool lookup failed (HTTP ${status})`);
+  return json.data.map((p: any) =>
+    poolFromAttributes(p.id, p.attributes || {}, p.relationships)
+  );
+}
+
+/**
+ * CoinGecko JSON:API puts the DEX in `relationships.dex.data.id`, not in
+ * attributes. Keep an attributes fallback for older response shapes.
+ */
+export function dexFromRelationships(relationships: any): string | null {
+  const id = relationships?.dex?.data?.id;
+  if (id == null || String(id) === "") return null;
+  return String(id).replace(/^solana_/, "");
+}
+
+function poolFromAttributes(id: string, a: any, relationships?: any): CgPool {
+  return {
+    id,
+    address: rawPoolAddress(id),
+    name: a.name ?? "",
+    dex: dexFromRelationships(relationships) ?? a.dex_id ?? null,
+    reserveUsd: num(a.reserve_in_usd),
+    volume24hUsd: num(a.volume_usd?.h24),
+    priceChange24hPct: num(a.price_change_percentage?.h24),
+    poolCreatedAt: a.pool_created_at ?? null,
+    lockedLiquidityPct: num(a.locked_liquidity_percentage),
+    fdvUsd: num(a.fdv_usd),
+    marketCapUsd: num(a.market_cap_usd),
+    txns24h: a.transactions?.h24
+      ? {
+          buys: Number(a.transactions.h24.buys || 0),
+          sells: Number(a.transactions.h24.sells || 0),
+          buyers: Number(a.transactions.h24.buyers || 0),
+          sellers: Number(a.transactions.h24.sellers || 0),
+        }
+      : null,
+  };
+}
+
+export async function cgGetPool(address: string): Promise<CgPool | null> {
+  const { status, json } = await cgFetch(`/onchain/networks/solana/pools/${address}`);
+  if (status !== 200 || !json?.data?.attributes) return null;
+  return poolFromAttributes(json.data.id, json.data.attributes, json.data.relationships);
+}
+
+export async function cgGetPoolTrades(address: string, limit = 10): Promise<CgTrade[]> {
+  const { status, json } = await cgFetch(`/onchain/networks/solana/pools/${address}/trades`);
+  if (status !== 200 || !Array.isArray(json?.data)) return [];
+  return json.data.slice(0, limit).map((t: any) => {
+    const a = t.attributes || {};
+    return {
+      kind: a.kind ?? "?",
+      blockTimestamp: a.block_timestamp ?? null,
+      txHash: a.tx_hash ?? null,
+      fromAddress: a.tx_from_address ?? null,
+      volumeUsd: num(a.volume_in_usd),
+      priceUsd: num(a.price_from_in_usd ?? a.price_to_in_usd),
+    };
+  });
+}
+
+export async function cgGetPoolOhlcv(address: string, limit = 24): Promise<CgOhlcvPoint[]> {
+  const { status, json } = await cgFetch(
+    `/onchain/networks/solana/pools/${address}/ohlcv/hour?aggregate=1&limit=${limit}`
+  );
+  const list = json?.data?.attributes?.ohlcv_list;
+  if (status !== 200 || !Array.isArray(list)) return [];
+  return list.map((row: any[]) => ({
+    t: row[0], o: row[1], h: row[2], l: row[3], c: row[4], v: row[5],
+  }));
+}
+
+export interface CgTopHolder {
+  rank: number;
+  address: string;
+  label: string | null;
+  amount: string | null;
+  percentage: number | null;
+  valueUsd: number | null;
+}
+
+export interface CgTopHoldersResult {
+  available: boolean;
+  holders: CgTopHolder[];
+  lastUpdatedAt: string | null;
+  reason: string | null;
+}
+
+/**
+ * Official holder endpoint: GET /onchain/networks/{network}/tokens/{address}/top_holders
+ * (Analyst+; max 40 holders for Solana). On a Demo key we do not probe an
+ * unsupported endpoint — we return an explicit, non-fabricated reason.
+ */
+export async function cgGetTopHolders(mint: string, limit = 40): Promise<CgTopHoldersResult> {
+  const plan = coingeckoPlanInfo();
+  if (!plan.holdersAvailable) {
+    return {
+      available: false,
+      holders: [],
+      lastUpdatedAt: null,
+      reason:
+        "CoinGecko top_holders requires Analyst plan or above; the configured credential is Demo",
+    };
+  }
+  const holders = Math.max(1, Math.min(40, Math.floor(limit)));
+  const qs = new URLSearchParams({ holders: String(holders) });
+  const { status, json } = await cgFetch(
+    `/onchain/networks/solana/tokens/${mint}/top_holders?${qs.toString()}`
+  );
+  if (status === 429 || status >= 500) {
+    throw new UpstreamError("coingecko", status, `holder lookup failed (HTTP ${status})`);
+  }
+  if (status === 401 || status === 403) {
+    return {
+      available: false,
+      holders: [],
+      lastUpdatedAt: null,
+      reason: `CoinGecko top_holders is not available for the configured credential (HTTP ${status})`,
+    };
+  }
+  if (status === 404) {
+    return {
+      available: false,
+      holders: [],
+      lastUpdatedAt: null,
+      reason: "CoinGecko top_holders returned 404 for this token",
+    };
+  }
+  const list = json?.data?.attributes?.holders;
+  if (status !== 200 || !Array.isArray(list)) {
+    return {
+      available: false,
+      holders: [],
+      lastUpdatedAt: null,
+      reason: `CoinGecko top_holders returned an unexpected response (HTTP ${status})`,
+    };
+  }
+  return {
+    available: true,
+    lastUpdatedAt: json?.data?.attributes?.last_updated_at ?? null,
+    holders: list.slice(0, holders).map((h: any) => ({
+      rank: Number(h.rank ?? 0),
+      address: String(h.address ?? ""),
+      label: h.label != null ? String(h.label) : null,
+      amount: h.amount != null ? String(h.amount) : null,
+      percentage: num(h.percentage),
+      valueUsd: num(h.value),
+    })),
+    reason: null,
+  };
+}

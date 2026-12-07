@@ -1,0 +1,36 @@
+{
+  "name": "exitreality",
+  "version": "1.0.0",
+  "description": "ExitReality \u2014 Solana exit-liquidity forensics (CoinGecko Analyst + Jupiter Swap API v2, quote-only)",
+  "main": "index.js",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start -p ${PORT:-3000} -H 0.0.0.0",
+    "test": "node --test tests/math.test.ts tests/regression.test.ts tests/tokens.test.ts tests/wallet.test.ts tests/concentration.test.ts tests/cache.test.ts tests/format.test.ts",
+    "test:integration": "node scripts/test-integration.mjs",
+    "test:acceptance": "bash scripts/test-acceptance.sh"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@solana/web3.js": "^3.2.1",
+    "next": "^15.5.29",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.5",
+    "@types/node": "^26.6.11",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "postcss": "^8.5.34",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3"
+  },
+  "type": "module",
+  "overrides": {
+    "postcss": "$postcss"
+  }
+}
