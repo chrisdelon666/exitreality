@@ -8,6 +8,7 @@ Built for the **CoinGecko × Superteam Long Tail hackathon** (Analytics, Data & 
 
 - **Live Production App:** https://exitreality.vercel.app/
 - **Public Repository:** https://github.com/chrisdelon666/exitreality
+- **Demo Video (2:29):** https://youtu.be/1J3hRTPPdcc
 
 ## Preview & Live Screenshots
 
@@ -94,6 +95,22 @@ scripts/test-integration.mjs    Integration tests vs a running server
 scripts/verify-p1.mjs   Live P1 checks (compare/wallet/concentration/brief)
 scripts/test-acceptance.sh      Build + prod server + HTTP checks
 ```
+
+## How CoinGecko API is used
+
+CoinGecko's Onchain API is the core market-data backbone across every workflow in ExitReality:
+- `GET /onchain/networks/solana/tokens/{mint}` — live spot reference price (sizing every exit quote), FDV, market cap, 24h volume, and token decimals cross-checked against Solana RPC.
+- `GET /onchain/networks/solana/tokens/multi/{addresses}` — batched multi-mint pricing/metadata for read-only Solana wallet scans (up to 100 mints in chunked requests).
+- `GET /onchain/networks/solana/tokens/{mint}/pools` and `/onchain/networks/solana/pools/{pool}` — top-pool reserve (driving the `x·y=k` single-pool contrast model), DEX relationship extraction, pool age, 24h buy/sell imbalance, and raw `locked_liquidity_percentage` risk flagging.
+- `GET /onchain/networks/solana/pools/{pool}/trades` and `/ohlcv/hour` — live recent swaps and 24-hour price sparkline.
+- `GET /onchain/networks/solana/tokens/{mint}/top_holders` — implemented with an explicit plan guard (Demo tier transparently reports Analyst+ requirement and falls back to Solana RPC).
+- All CoinGecko API calls run strictly server-side inside Next.js Route Handlers with 60s complete-only TTL caching, and linked **“Data by CoinGecko API”** attribution is shown on `/`, `/report`, `/embed`, and exported Markdown research briefs.
+
+## How Solana is used
+
+- **Solana RPC (`@solana/web3.js` + `SOLANA_RPC_URL`):** `getTokenSupply` cross-checks token decimals against CoinGecko (blocking trade sizing on conflict), `getTokenAccountsByOwner` scans classic SPL and Token-2022 balances for read-only public wallet exit analysis, and `getTokenLargestAccounts` provides the verified concentration fallback.
+- **Jupiter Swap API v2 (`GET /swap/v2/order`, quote-only without `taker`):** Live routed Solana DEX quotes (`transaction: null`, zero custody, zero wallet connection, zero signing) settled in 6-decimal Solana USDC across Orca, Meteora, Raydium, OKX, and Metis/JupiterZ.
+- **Solscan deep links:** Direct explorer links for recent top-pool trades and largest token accounts.
 
 ## APIs used (all live, no mock data)
 
