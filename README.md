@@ -22,9 +22,13 @@ Built for the **CoinGecko × Superteam Long Tail hackathon** (Analytics, Data & 
 |---|---|
 | ![Cross-Token Comparison](docs/media/03-cross-token-comparison.png) | ![Multi-Pool Fragility and 7d OHLCV](docs/media/04-multi-pool-fragility.png) |
 
-| Clean Sorted Read-Only Wallet Forensics | Live CoinGecko Analyst `top_holders` & Solana xStocks Token-2022 |
+| Clean Sorted Read-Only Wallet Forensics | Live CoinGecko Analyst Whale Exit Stress & 7d Holder Growth |
 |---|---|
-| ![Sorted Wallet Forensics](docs/media/05-wallet-exit-analysis.png) | ![CoinGecko Analyst Top Holders](docs/media/06-analyst-top-holders.png) |
+| ![Sorted Wallet Forensics](docs/media/05-wallet-exit-analysis.png) | ![CoinGecko Analyst Whale Stress and Top Holders](docs/media/06-analyst-top-holders.png) |
+
+| Sanitized CoinGecko Top Traders (Outlier & Transfer-In Guards) | 1-Click `1200×630` PNG Share Card Exporter |
+|---|---|
+| ![Sanitized CoinGecko Top Traders](docs/media/07-sanitized-top-traders.png) | ![1200x630 PNG Share Card](docs/media/08-sharecard-stonk.png) |
 
 ## Live demo (local)
 
