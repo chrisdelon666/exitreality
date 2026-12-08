@@ -18,9 +18,13 @@ Built for the **CoinGecko × Superteam Long Tail hackathon** (Analytics, Data & 
 |---|---|
 | ![Dashboard Hero](docs/media/01-dashboard-hero.png) | ![Exit Curve and Stress Slider](docs/media/02-exit-curve-ladder.png) |
 
-| Cross-Token Comparison (`STONK / BONK / JUP` & `xStocks`) | Multi-Pool Venue HHI Fragility & 7-Day (`168h`) OHLCV |
+| Cross-Token Comparison (`$SPYx / $NVDAx / $TSLAx` xStocks) | Multi-Pool Venue HHI Fragility & 7-Day (`168h`) OHLCV |
 |---|---|
 | ![Cross-Token Comparison](docs/media/03-cross-token-comparison.png) | ![Multi-Pool Fragility and 7d OHLCV](docs/media/04-multi-pool-fragility.png) |
+
+| Clean Sorted Read-Only Wallet Forensics | Live CoinGecko Analyst `top_holders` & Solana xStocks Token-2022 |
+|---|---|
+| ![Sorted Wallet Forensics](docs/media/05-wallet-exit-analysis.png) | ![CoinGecko Analyst Top Holders](docs/media/06-analyst-top-holders.png) |
 
 ## Live demo (local)
 
