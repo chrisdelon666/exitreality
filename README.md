@@ -8,7 +8,7 @@ Built for the **CoinGecko × Superteam Long Tail hackathon** (Analytics, Data & 
 
 - **Live Production App:** https://exitreality.vercel.app/
 - **Public Repository:** https://github.com/chrisdelon666/exitreality
-- **Demo Video (2:29):** https://youtu.be/1J3hRTPPdcc
+- **Demo Video (2:19):** https://youtu.be/YHreD38IuxU
 
 ## Preview & Live Production Screenshots (v2.2)
 
