@@ -7,7 +7,16 @@
 // accounts can have unknown beneficial owners. We therefore never present
 // account concentration as human-owner concentration or as an upper bound.
 import { getAnalyze, type AnalyzeData } from "./analyze";
-import { cgGetTopHolders, type CgTopHoldersResult } from "./coingecko";
+import {
+  cgGetTopHolders,
+  cgGetHoldersChart,
+  cgGetTopTraders,
+  cgGetTokenInfo,
+  type CgTopHoldersResult,
+  type CgHoldersChartResult,
+  type CgTopTradersResult,
+  type CgTokenMetaInfo,
+} from "./coingecko";
 import { rpcGetTokenLargestAccounts, rpcGetTokenSupply } from "./solana";
 import { classifyWalletError } from "./wallet";
 
@@ -50,6 +59,23 @@ export interface ConcentrationData {
   top5SharePct: number | null;
   top10SharePct: number | null;
   totalSupplyUi: number | null;
+  /** Count of returned top holders explicitly tagged as LP by CoinGecko (lower bound — not all LPs are labeled). */
+  lpAccountCount?: number;
+  /** Largest returned holder not tagged as LP, used for Whale Exit Stress calculation. */
+  largestNonLpHolder?: {
+    rank: number;
+    address: string;
+    uiAmount: number;
+    sharePctOfSupply: number | null;
+    valueUsd: number | null;
+    label: string | null;
+  } | null;
+  /** CoinGecko Analyst 7-day holder count trajectory (null/unavailable on Demo). */
+  holdersChart?: CgHoldersChartResult | null;
+  /** CoinGecko Analyst top smart-money traders by realized PnL (null/unavailable on Demo). */
+  topTraders?: CgTopTradersResult | null;
+  /** CoinGecko token /info metadata: GT Score, total holder count, and holder tier distribution. */
+  tokenMeta?: CgTokenMetaInfo | null;
   note: string;
   ownershipCaveat: string;
   /** False when a transient holder-endpoint error forced an RPC fallback. */
@@ -82,6 +108,8 @@ function fromCoinGecko(
     beneficialOwnership: "unverified",
   }));
   const top10 = sumTop(accounts, 10);
+  const lpAccountCount = accounts.filter((a) => a.label?.trim().toUpperCase() === "LP").length;
+  const nonLp = accounts.find((a) => a.label?.trim().toUpperCase() !== "LP") ?? null;
   return {
     mint,
     symbol,
@@ -97,6 +125,17 @@ function fromCoinGecko(
     top5SharePct: sumTop(accounts, 5),
     top10SharePct: top10,
     totalSupplyUi,
+    lpAccountCount,
+    largestNonLpHolder: nonLp
+      ? {
+          rank: nonLp.rank,
+          address: nonLp.address,
+          uiAmount: nonLp.uiAmount,
+          sharePctOfSupply: nonLp.sharePctOfSupply,
+          valueUsd: nonLp.valueUsd,
+          label: nonLp.label,
+        }
+      : null,
     note:
       `CoinGecko top_holders reports wallet addresses/labels, not a verified beneficial owner. ` +
       `${HOLDER_OWNERSHIP_CAVEAT} ` +
@@ -175,15 +214,32 @@ function fromRpc(
 export interface ConcentrationDeps {
   analyze: (mint: string) => Promise<AnalyzeData>;
   getTopHolders: (mint: string, limit: number) => Promise<CgTopHoldersResult>;
+  getHoldersChart?: (mint: string, days: number) => Promise<CgHoldersChartResult>;
+  getTopTraders?: (mint: string, limit: number) => Promise<CgTopTradersResult>;
+  getTokenInfo?: (mint: string) => Promise<CgTokenMetaInfo>;
   getLargestAccounts: typeof rpcGetTokenLargestAccounts;
   getSupply: typeof rpcGetTokenSupply;
 }
 
-export async function getConcentration(mint: string, overrides: Partial<ConcentrationDeps> = {}): Promise<ConcentrationData> {
+export interface ConcentrationOptions {
+  /** When true (e.g. /embed or /report), skip holders_chart, top_traders, and /info fan-out. */
+  lite?: boolean;
+}
+
+export async function getConcentration(
+  mint: string,
+  overrides: Partial<ConcentrationDeps> = {},
+  opts: ConcentrationOptions = {}
+): Promise<ConcentrationData> {
   const fetchedAt = new Date().toISOString();
+  const isMocked = Object.keys(overrides).length > 0;
+  const skipEnrichment = Boolean(opts.lite) || isMocked;
   const deps: ConcentrationDeps = {
     analyze: getAnalyze,
     getTopHolders: cgGetTopHolders,
+    getHoldersChart: skipEnrichment ? undefined : cgGetHoldersChart,
+    getTopTraders: skipEnrichment ? undefined : cgGetTopTraders,
+    getTokenInfo: skipEnrichment ? undefined : cgGetTokenInfo,
     getLargestAccounts: rpcGetTokenLargestAccounts,
     getSupply: rpcGetTokenSupply,
     ...overrides,
@@ -191,31 +247,59 @@ export async function getConcentration(mint: string, overrides: Partial<Concentr
   const analysis = await deps.analyze(mint);
   let cgResult: CgTopHoldersResult | null = null;
   let cgError: string | null = null;
-  try {
-    cgResult = await deps.getTopHolders(mint, 10);
-  } catch (e) {
-    const c = classifyWalletError(e);
-    cgError = `${c.kind}${c.status != null ? ` HTTP ${c.status}` : ""}: ${c.message}`;
-  }
-  const [largest, supply] = await Promise.all([
-    deps.getLargestAccounts(mint, 10),
-    deps.getSupply(mint),
+  const [holdersOutcome, holdersChart, topTraders, tokenMeta] = await Promise.all([
+    deps.getTopHolders(mint, opts.lite ? 10 : 20).catch((e) => {
+      const c = classifyWalletError(e);
+      cgError = `${c.kind}${c.status != null ? ` HTTP ${c.status}` : ""}: ${c.message}`;
+      return null;
+    }),
+    deps.getHoldersChart ? deps.getHoldersChart(mint, 7).catch(() => null) : Promise.resolve(null),
+    deps.getTopTraders ? deps.getTopTraders(mint, 10).catch(() => null) : Promise.resolve(null),
+    deps.getTokenInfo ? deps.getTokenInfo(mint).catch(() => null) : Promise.resolve(null),
   ]);
-  const totalSupplyUi = largest?.totalSupplyUi ?? supply?.uiAmount ?? null;
+  cgResult = holdersOutcome;
+
+  const enrichmentTransient = Boolean(
+    holdersChart?.transientError || topTraders?.transientError || tokenMeta?.transientError
+  );
+
+  // Use totalSupplyUi already retrieved by getAnalyze's single RPC call (zero extra RPC calls!)
+  const analyzeSupplyUi =
+    analysis.totalSupplyUi != null && Number.isFinite(analysis.totalSupplyUi)
+      ? analysis.totalSupplyUi
+      : null;
 
   const cgData = cgResult
     ? fromCoinGecko(mint, analysis.symbol, fetchedAt, {
         ...cgResult,
         reason: cgResult.reason ?? cgError,
-      }, totalSupplyUi)
+      }, analyzeSupplyUi)
     : null;
-  if (cgData) return cgData;
+  if (cgData) {
+    return {
+      ...cgData,
+      complete: cgData.complete && !enrichmentTransient,
+      holdersChart: holdersChart?.available ? holdersChart : null,
+      topTraders: topTraders?.available ? topTraders : null,
+      tokenMeta: tokenMeta?.available ? tokenMeta : null,
+    };
+  }
 
+  const [largest, supply] = await Promise.all([
+    deps.getLargestAccounts(mint, 10),
+    analyzeSupplyUi != null ? Promise.resolve(null) : deps.getSupply(mint),
+  ]);
+  const totalSupplyUi = largest?.totalSupplyUi ?? analyzeSupplyUi ?? supply?.uiAmount ?? null;
   const rpcData = fromRpc(mint, analysis.symbol, fetchedAt, largest, totalSupplyUi);
   const reason = cgError ?? cgResult?.reason ?? null;
-  const transient = reason != null && /rate-limit|timeout|server-error|network-error|upstream-error/i.test(reason);
+  const transient =
+    enrichmentTransient ||
+    (reason != null && /rate-limit|timeout|server-error|network-error|upstream-error/i.test(reason));
   return {
     ...rpcData,
+    holdersChart: holdersChart?.available ? holdersChart : null,
+    topTraders: topTraders?.available ? topTraders : null,
+    tokenMeta: tokenMeta?.available ? tokenMeta : null,
     coinGeckoHoldersReason: reason,
     complete: rpcData.complete && !transient,
     note:

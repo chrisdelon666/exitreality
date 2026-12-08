@@ -11,6 +11,7 @@ import {
   shortfallLabel,
   fmtUsdAdaptive,
 } from "./math";
+import { computeExitIntelligence } from "./fragility";
 
 export interface BriefInput {
   title: string;
@@ -63,6 +64,18 @@ export function buildBriefMarkdown(input: BriefInput): string {
     lines.push(`- 24h volume: ${fmtUsd0(a.token.volume24hUsd)}`);
     lines.push(`- Top-pool reserve: ${fmtUsd0(a.topPool?.reserveUsd ?? null)}`);
     lines.push(`- Top-pool locked liquidity: ${a.topPool?.lockedLiquidityPct != null ? fmtPct(a.topPool.lockedLiquidityPct, a.topPool.lockedLiquidityPct > 0 && a.topPool.lockedLiquidityPct < 0.01 ? 4 : 2) : "n/a"}`);
+    if (a.fragility && a.fragility.poolCount > 0) {
+      lines.push(`- Multi-pool tracked depth: ${fmtUsd0(a.fragility.totalTrackedReserveUsd)} across ${a.fragility.poolCount} pools / ${a.fragility.dexCount} DEXes (HHI ${a.fragility.poolHhi ?? "n/a"}, ${a.fragility.dispersionLabel})`);
+    }
+    if (a.authorities) {
+      lines.push(`- Solana program & authorities: ${a.authorities.program ?? "unknown"} · Mint ${a.authorities.mintAuthorityRevoked ? "revoked" : "active"} · Freeze ${a.authorities.freezeAuthorityRevoked ? "revoked" : "active"}${a.authorities.hasPermanentDelegateExtension ? " · Permanent-Delegate ext" : ""}${a.authorities.hasTransferFeeExtension ? " · Transfer-Fee ext" : ""}`);
+    }
+    if (input.exit) {
+      const intel = computeExitIntelligence(a.token.fdvUsd, input.exit.ladder, input.exit.rows, a.topPool?.reserveUsd ?? null);
+      if (intel.paperToExitMultiple != null && intel.exitCapacity5PctUsd != null) {
+        lines.push(`- Paper-to-Exit Multiple (≤5%): ${intel.paperToExitIsUpperBound ? "≤ " : ""}${Math.round(intel.paperToExitMultiple).toLocaleString("en-US")}× (${intel.paperToExitIsUpperBound ? "≥ " : ""}${fmtUsd0(intel.exitCapacity5PctUsd)} exits ≤5%)`);
+      }
+    }
     lines.push(`- Decimals: ${a.decimals ?? "n/a"}`);
     lines.push(`- Source: ${a.source}; fetched at ${a.fetchedAt}`);
   } else if (input.exit) {
@@ -89,6 +102,9 @@ export function buildBriefMarkdown(input: BriefInput): string {
       const shortfall =
         typeof r.executionShortfallPct === "number" ? r.executionShortfallPct : null;
       lines.push(`| ${fmtUsd0(r.sizeUsd)} | ${fmtUsd(r.outUsd)} | ${fmtPct(shortfall)} (${shortfallLabel(shortfall)}) |`);
+    }
+    for (const u of e.unquotableSizes ?? []) {
+      lines.push(`| ${fmtUsd0(u.sizeUsd)} | n/a | No Jupiter route (${u.reason}) |`);
     }
     lines.push("");
     // Ladder: contract shape {thresholdPct, sizeUsd, kind, basis,
@@ -187,14 +203,27 @@ export function buildBriefMarkdown(input: BriefInput): string {
     lines.push(`- Top 3 ${unit}s: ${fmtPct(k.top3SharePct)} of supply`);
     lines.push(`- Top 5 ${unit}s: ${fmtPct(k.top5SharePct)} of supply`);
     lines.push(`- Top 10 ${unit}s: ${fmtPct(k.top10SharePct)} of supply`);
+    if (k.tokenMeta?.holderCount != null) {
+      lines.push(`- Total holders (CoinGecko): ${k.tokenMeta.holderCount.toLocaleString("en-US")}${k.tokenMeta.gtScore != null ? ` · GT Score ${k.tokenMeta.gtScore.toFixed(1)}/100` : ""}`);
+    }
+    if (k.holdersChart?.available && k.holdersChart.deltaPct != null) {
+      lines.push(`- 7d holder growth: ${k.holdersChart.startHolders?.toLocaleString("en-US")} → ${k.holdersChart.endHolders?.toLocaleString("en-US")} (${k.holdersChart.deltaPct >= 0 ? "+" : ""}${k.holdersChart.deltaPct.toFixed(2)}%)`);
+    }
+    if (k.largestNonLpHolder?.valueUsd && input.exit && input.analyze) {
+      const intel = computeExitIntelligence(input.analyze.token.fdvUsd, input.exit.ladder, input.exit.rows, input.analyze.topPool?.reserveUsd ?? null);
+      if (intel.exitCapacity5PctUsd && intel.exitCapacity5PctUsd > 0) {
+        const mult = k.largestNonLpHolder.valueUsd / intel.exitCapacity5PctUsd;
+        lines.push(`- Whale Exit Overhang: #1 non-LP-labeled address (\`${k.largestNonLpHolder.address}\`, ${fmtUsd0(k.largestNonLpHolder.valueUsd)}) = ${intel.paperToExitIsUpperBound ? "≤ " : ""}${mult.toFixed(1)}× entire ≤5% exit capacity (unlabeled addresses may include LP/CEX/custodian vaults)`);
+      }
+    }
     lines.push(`- Total supply: ${fmtNum(k.totalSupplyUi)} tokens`);
     lines.push("");
     if (k.accounts.length > 0) {
-      lines.push(`| # | ${k.sourceKind === "coingecko-top-holders" ? "Wallet address / label" : "Token account"} | Balance | Share of supply |`);
-      lines.push("| --- | --- | --- | --- |");
-      k.accounts.forEach((a, i) => {
+      lines.push(`| # | ${k.sourceKind === "coingecko-top-holders" ? "Wallet address / label" : "Token account"} | Balance | Value (USD) | Share of supply |`);
+      lines.push("| --- | --- | --- | --- | --- |");
+      k.accounts.slice(0, 12).forEach((a, i) => {
         const label = a.label ? ` (${a.label})` : "";
-        lines.push(`| ${a.rank || i + 1} | \`${a.address}\`${label} | ${fmtNum(a.uiAmount)} | ${fmtPct(a.sharePctOfSupply)} |`);
+        lines.push(`| ${a.rank || i + 1} | \`${a.address}\`${label} | ${fmtNum(a.uiAmount)} | ${fmtUsd0(a.valueUsd)} | ${fmtPct(a.sharePctOfSupply)} |`);
       });
     } else {
       lines.push("Largest-account data is unavailable; no concentration shares are reported.");

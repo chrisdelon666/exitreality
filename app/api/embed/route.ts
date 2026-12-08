@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getExit } from "@/lib/exit";
 import { getAnalyze } from "@/lib/analyze";
+import { computeExitIntelligence } from "@/lib/fragility";
 import { cacheGet, cacheSet } from "@/lib/cache";
 import { isValidMint, DEFAULT_MINT } from "@/lib/tokens";
 
@@ -26,6 +27,12 @@ export async function GET(req: Request) {
       getAnalyze(mint),
       getExit(mint, [1000, 10000, 50000]),
     ]);
+    const intel = computeExitIntelligence(
+      analysis.token.fdvUsd,
+      exit.ladder,
+      exit.rows,
+      analysis.topPool?.reserveUsd ?? null
+    );
     const data = {
       mint,
       symbol: analysis.symbol,
@@ -42,14 +49,18 @@ export async function GET(req: Request) {
             poolCreatedAt: analysis.topPool.poolCreatedAt,
           }
         : null,
+      fragility: analysis.fragility,
+      authorities: analysis.authorities,
+      intel,
       exit: exit.rows.map((r) => ({
         sizeUsd: r.sizeUsd,
         outUsd: r.outUsd,
         executionShortfallPct: r.executionShortfallPct,
         router: r.router,
       })),
+      unquotableSizes: exit.unquotableSizes ?? [],
       ladder: exit.ladder,
-      source: "CoinGecko Onchain API + Jupiter Swap API v2 (quote-only)",
+      source: "CoinGecko Onchain API + Jupiter Swap API v2 (quote-only) + Solana RPC",
       fetchedAt: exit.fetchedAt,
       complete: analysis.complete,
     };

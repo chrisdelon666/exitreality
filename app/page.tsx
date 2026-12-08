@@ -130,7 +130,26 @@ interface ConcentrationPayload {
   coinGeckoLastUpdatedAt: string | null;
   accounts: { address: string; uiAmount: number; sharePctOfSupply: number | null; rank: number; label: string | null; valueUsd: number | null; accountType: "wallet-address" | "token-account" | "unknown"; ownerAuthority: string | null; beneficialOwnership: "unverified" }[];
   top1SharePct: number | null; top3SharePct: number | null; top5SharePct: number | null; top10SharePct: number | null;
-  totalSupplyUi: number | null; note: string; ownershipCaveat: string;
+  totalSupplyUi: number | null;
+  lpAccountCount?: number;
+  largestNonLpHolder?: { rank: number; address: string; uiAmount: number; sharePctOfSupply: number | null; valueUsd: number | null; label: string | null } | null;
+  holdersChart?: {
+    available: boolean; days: number;
+    points: { t: string; holders: number }[];
+    startHolders: number | null; endHolders: number | null; deltaHolders: number | null; deltaPct: number | null;
+  } | null;
+  topTraders?: {
+    available: boolean;
+    traders: { address: string; realizedPnlUsd: number | null; unrealizedPnlUsd: number | null; totalBuyUsd: number | null; totalSellUsd: number | null; totalBuyCount: number | null; totalSellCount: number | null; avgBuyPriceUsd: number | null; avgSellPriceUsd: number | null; explorerUrl: string | null }[];
+  } | null;
+  tokenMeta?: {
+    available: boolean;
+    gtScore: number | null;
+    holderCount: number | null;
+    distribution: { top10Pct: number | null; rank11To20Pct: number | null; rank21To40Pct: number | null; restPct: number | null } | null;
+    lastUpdatedAt: string | null;
+  } | null;
+  note: string; ownershipCaveat: string;
 }
 
 function fmtNum(n: number | null | undefined, dp = 2): string {
@@ -231,6 +250,8 @@ export default function Dashboard() {
   const [showAllWalletHoldings, setShowAllWalletHoldings] = useState(false);
   const [concentration, setConcentration] = useState<ConcentrationPayload | null>(null);
   const [concLoading, setConcLoading] = useState(false);
+  const [concTab, setConcTab] = useState<"holders" | "traders">("holders");
+  const [showAllHolders, setShowAllHolders] = useState(false);
   const [briefBusy, setBriefBusy] = useState(false);
   // Rank-1 discovery + search state (live CoinGecko Onchain API)
   const [trending, setTrending] = useState<DiscoveredToken[]>([]);
@@ -346,6 +367,8 @@ export default function Dashboard() {
     setAnalyze(null);
     setExit(null);
     setConcentration(null);
+    setConcTab("holders");
+    setShowAllHolders(false);
     setCacheHit(false);
     setError(null);
     setExitError(null);
@@ -590,7 +613,15 @@ export default function Dashboard() {
   const embedUrl = typeof window !== "undefined"
     ? `${window.location.origin}/embed?${new URLSearchParams({ mint }).toString()}`
     : `/embed?${new URLSearchParams({ mint }).toString()}`;
-  const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="420" frameborder="0" loading="lazy" title="ExitReality — ${symbol} exit liquidity"></iframe>`;
+  const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="470" frameborder="0" loading="lazy" title="ExitReality — ${symbol} exit liquidity"></iframe>`;
+  const inspectWalletFromHolder = useCallback((addr: string) => {
+    setWalletInput(addr);
+    loadWalletAddress(addr);
+    if (typeof document !== "undefined") {
+      document.querySelector("#wallet")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [loadWalletAddress]);
+
   const xSummary = useMemo(() => {
     if (!analyze) return "";
     const parts = (exit?.rows ?? []).map(
@@ -614,6 +645,50 @@ export default function Dashboard() {
         : null,
     [analyze, exit, topPool]
   );
+
+  const whaleOverhang = useMemo(() => {
+    const whale = concentration?.largestNonLpHolder;
+    const cap5 = exitIntel?.exitCapacity5PctUsd;
+    if (!whale?.valueUsd || whale.valueUsd <= 0 || !cap5 || cap5 <= 0) return null;
+    return {
+      whale,
+      multiple: whale.valueUsd / cap5,
+      isUpperBound: Boolean(exitIntel?.paperToExitIsUpperBound),
+      cap5,
+    };
+  }, [concentration, exitIntel]);
+
+  const xThread = useMemo(() => {
+    if (!analyze) return "";
+    const mult = exitIntel?.paperToExitMultiple != null
+      ? `${exitIntel.paperToExitIsUpperBound ? "≤" : ""}${Math.round(exitIntel.paperToExitMultiple).toLocaleString()}×`
+      : "n/a";
+    const cap5 = exitIntel?.exitCapacity5PctUsd != null
+      ? `${exitIntel.paperToExitIsUpperBound ? "≥" : ""}${fmtUsdFull(exitIntel.exitCapacity5PctUsd)}`
+      : "n/a";
+    const rowLines = (exit?.rows ?? [])
+      .map((r) => `• ${fmtUsd(r.sizeUsd, 0)} → ${fmtUsd(r.outUsd)} (${fmtShortfall(r.executionShortfallPct)})`)
+      .join("\n");
+    const post1 =
+      `1/3 Paper FDV vs. Exit Reality on $${symbol} (live Solana forensics):\n` +
+      `Price ${fmtPrice(analyze.token.priceUsd)} · Paper FDV ${fmtUsdFull(analyze.token.fdvUsd)}\n` +
+      `Paper-to-Exit Multiple (≤5%): ${mult} (${cap5} exits ≤5%)\n` +
+      `Tracked depth: ${fragility ? `${fmtUsdFull(fragility.totalTrackedReserveUsd)} across ${fragility.poolCount} pools / ${fragility.dexCount} DEXes (HHI ${fragility.poolHhi ?? "—"})` : "n/a"}`;
+    const post2 =
+      `2/3 Live Jupiter v2 quote-only exit simulation ($${symbol} → USDC):\n` +
+      `${rowLines || "No live route available"}\n` +
+      (whaleOverhang
+        ? `Whale stress: #1 non-LP-labeled address (${fmtUsdFull(whaleOverhang.whale.valueUsd)}) = ${whaleOverhang.isUpperBound ? "≤" : ""}${whaleOverhang.multiple.toFixed(1)}× entire ≤5% exit capacity (may include unlabeled LP/CEX/custodian).`
+        : `Top-pool locked share: ${lockedPct != null ? fmtPct(lockedPct, 2) : "n/a"}.`);
+    const post3 =
+      `3/3 On-chain & holder context:\n` +
+      (concentration?.holdersChart?.deltaPct != null
+        ? `7d holder growth: ${concentration.holdersChart.startHolders?.toLocaleString()} → ${concentration.holdersChart.endHolders?.toLocaleString()} (${concentration.holdersChart.deltaPct >= 0 ? "+" : ""}${concentration.holdersChart.deltaPct.toFixed(1)}%)\n`
+        : "") +
+      (concentration?.top10SharePct != null ? `Top 10 holders: ${fmtPct(concentration.top10SharePct)} of supply\n` : "") +
+      `Full live report (Data by CoinGecko API + Jupiter v2 + Solana RPC):\n${reportUrl}`;
+    return `${post1}\n\n---\n\n${post2}\n\n---\n\n${post3}`;
+  }, [analyze, exit, exitIntel, fragility, whaleOverhang, lockedPct, concentration, symbol, reportUrl]);
 
   const isToken2022 = analyze?.authorities?.program === "spl-token-2022";
   const isRegulatedRwa = isToken2022 && SOLANA_RWA_TOKENS.some((t) => t.mint === mint);
@@ -1513,13 +1588,245 @@ export default function Dashboard() {
             )}
           </section>
 
-          {/* Holder concentration */}
+          {/* Holder concentration, Whale Dump Stress, 7d Holder Growth & Top Traders */}
           <section id="concentration" className="card mb-6 p-4 sm:p-5">
-            <h2 className="mb-3 text-lg font-bold">Holder concentration — ${symbol} {concentration ? `(${concentration.sourceKind === "coingecko-top-holders" ? "CoinGecko top holders" : concentration.sourceKind === "solana-rpc-token-accounts" ? "Solana RPC token accounts" : "unavailable"})` : ""}</h2>
-            {concLoading && <p className="text-sm text-slate-400">Loading largest accounts…</p>}
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-bold">
+                  Holder concentration &amp; whale stress — ${symbol}{" "}
+                  {concentration ? `(${concentration.sourceKind === "coingecko-top-holders" ? "CoinGecko Analyst" : concentration.sourceKind === "solana-rpc-token-accounts" ? "Solana RPC" : "unavailable"})` : ""}
+                </h2>
+                {concentration?.tokenMeta?.holderCount != null && (
+                  <p className="text-xs text-slate-400 tabular-nums">
+                    Total holders: <b className="text-slate-200">{concentration.tokenMeta.holderCount.toLocaleString()}</b>
+                    {concentration.tokenMeta.gtScore != null && (
+                      <> · CoinGecko GT Score: <b className="text-emerald-300">{concentration.tokenMeta.gtScore.toFixed(1)}/100</b></>
+                    )}
+                    {concentration.lpAccountCount ? <> · {concentration.lpAccountCount} LP-tagged wallet(s) in top {concentration.accounts.length}</> : null}
+                  </p>
+                )}
+              </div>
+              {concentration?.topTraders?.available && concentration.topTraders.traders.length > 0 && (
+                <div className="inline-flex rounded-lg border border-slate-700/80 bg-slate-950/70 p-0.5 text-xs font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setConcTab("holders")}
+                    className={`rounded-md px-2.5 py-1 transition ${concTab === "holders" ? "bg-emerald-500 text-emerald-950 font-bold" : "text-slate-300 hover:text-white"}`}
+                  >
+                    Top Holders ({concentration.accounts.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConcTab("traders")}
+                    className={`rounded-md px-2.5 py-1 transition ${concTab === "traders" ? "bg-sky-400 text-slate-950 font-bold" : "text-slate-300 hover:text-white"}`}
+                  >
+                    Top Traders ({concentration.topTraders.traders.length})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {concLoading && <p className="text-sm text-slate-400">Loading CoinGecko holder concentration &amp; smart-money analytics…</p>}
             {concentration ? (
               <>
-                {concentration.accounts.length > 0 ? (
+                {/* Whale Dump Stress Banner (CoinGecko Analyst #1 non-LP-labeled address vs Jupiter <=5% exit capacity) */}
+                {whaleOverhang && (() => {
+                  const highRisk = !whaleOverhang.isUpperBound && whaleOverhang.multiple >= 5;
+                  const toneBorder = highRisk
+                    ? "border-amber-500/45 bg-amber-500/10"
+                    : whaleOverhang.isUpperBound
+                    ? "border-sky-500/35 bg-sky-500/10"
+                    : "border-emerald-500/35 bg-emerald-500/10";
+                  const toneTitle = highRisk
+                    ? "text-amber-300"
+                    : whaleOverhang.isUpperBound
+                    ? "text-sky-300"
+                    : "text-emerald-300";
+                  return (
+                    <div className={`mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 ${toneBorder}`}>
+                      <div className="min-w-0">
+                        <p className={`text-[11px] font-bold uppercase tracking-wide ${toneTitle}`}>
+                          Whale Exit Stress Test (CoinGecko Top Holder × Jupiter ≤5% Capacity)
+                        </p>
+                        <p className="mt-0.5 text-sm text-slate-100 tabular-nums">
+                          #1 non-LP-labeled address (<span className="mono text-xs text-sky-300">{truncMint(whaleOverhang.whale.address)}</span>,{" "}
+                          <b>{fmtUsdFull(whaleOverhang.whale.valueUsd)}</b> / {whaleOverhang.whale.sharePctOfSupply != null ? fmtPct(whaleOverhang.whale.sharePctOfSupply) : "—"} supply) holds{" "}
+                          <b className={toneTitle}>
+                            {whaleOverhang.isUpperBound ? "≤ " : ""}{whaleOverhang.multiple.toFixed(1)}×
+                          </b>{" "}
+                          the entire ≤5% exit capacity ({whaleOverhang.isUpperBound ? "≥ " : ""}{fmtUsdFull(whaleOverhang.cap5)}).
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-slate-400">
+                          {whaleOverhang.isUpperBound ? "Upper bound — $200K probe cap reached, true overhang may be lower. " : ""}
+                          Unlabeled addresses may include LP, CEX, or custodian vaults
+                          {(concentration.lpAccountCount ?? 0) === 0 ? " (0 LP labels returned by CoinGecko for this token)." : "."}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => inspectWalletFromHolder(whaleOverhang.whale.address)}
+                        className="btn !min-h-9 !px-3 !py-1.5 text-xs font-bold text-emerald-200 border-emerald-500/40 whitespace-nowrap"
+                      >
+                        Inspect whale wallet →
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {/* 7-Day Holder Growth & Supply Distribution Strip (CoinGecko Analyst) */}
+                {(concentration.holdersChart?.available || concentration.tokenMeta?.distribution) && (
+                  <div className="mb-4 grid gap-3 lg:grid-cols-2">
+                    {concentration.holdersChart?.available && concentration.holdersChart.points.length >= 2 && (() => {
+                      const pts = concentration.holdersChart.points;
+                      const minH = Math.min(...pts.map((p) => p.holders));
+                      const maxH = Math.max(...pts.map((p) => p.holders));
+                      const span = Math.max(1, maxH - minH);
+                      const W = 320, H = 64, padL = 44, padR = 8, padY = 8;
+                      const d = pts
+                        .map((p, i) => {
+                          const x = padL + (i / (pts.length - 1)) * (W - padL - padR);
+                          const y = padY + (1 - (p.holders - minH) / span) * (H - padY * 2);
+                          return `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`;
+                        })
+                        .join(" ");
+                      const up = (concentration.holdersChart.deltaHolders ?? 0) >= 0;
+                      const fmtK = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(Math.round(n)));
+                      return (
+                        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3">
+                          <div className="flex items-baseline justify-between gap-2 text-xs">
+                            <span className="font-semibold text-slate-300">7d Holder Growth (CoinGecko Analyst)</span>
+                            <span className={`font-bold tabular-nums ${up ? "text-emerald-400" : "text-red-400"}`}>
+                              {concentration.holdersChart.deltaHolders != null ? `${up ? "+" : ""}${concentration.holdersChart.deltaHolders.toLocaleString()}` : "—"}
+                              {concentration.holdersChart.deltaPct != null ? ` (${up ? "+" : ""}${concentration.holdersChart.deltaPct.toFixed(2)}%)` : ""}
+                            </span>
+                          </div>
+                          <svg viewBox={`0 0 ${W} ${H}`} className="mt-1.5 h-16 w-full" role="img" aria-label="7-day holder count chart">
+                            <text x={padL - 5} y={padY + 4} fill="#64748b" fontSize="9" textAnchor="end">{fmtK(maxH)}</text>
+                            <text x={padL - 5} y={H - padY + 2} fill="#64748b" fontSize="9" textAnchor="end">{fmtK(minH)}</text>
+                            <line x1={padL} y1={padY} x2={W - padR} y2={padY} stroke="#1e293b" strokeDasharray="2 3" />
+                            <line x1={padL} y1={H - padY} x2={W - padR} y2={H - padY} stroke="#1e293b" strokeDasharray="2 3" />
+                            <path d={d} fill="none" stroke={up ? "#34d399" : "#f87171"} strokeWidth="2" strokeLinejoin="round" />
+                          </svg>
+                          <p className="text-[11px] text-slate-400 tabular-nums">
+                            {concentration.holdersChart.startHolders?.toLocaleString()} → <b className="text-slate-200">{concentration.holdersChart.endHolders?.toLocaleString()}</b> holders over {concentration.holdersChart.days}d (zoomed Y-axis)
+                          </p>
+                        </div>
+                      );
+                    })()}
+                    {concentration.tokenMeta?.distribution && (() => {
+                      const dist = concentration.tokenMeta.distribution;
+                      const segs = [
+                        { label: "Top 10", pct: dist.top10Pct ?? 0, color: "#f59e0b" },
+                        { label: "11–20", pct: dist.rank11To20Pct ?? 0, color: "#38bdf8" },
+                        { label: "21–40", pct: dist.rank21To40Pct ?? 0, color: "#a78bfa" },
+                        { label: "Rest", pct: dist.restPct ?? 0, color: "#10b981" },
+                      ].filter((s) => s.pct > 0);
+                      return (
+                        <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 flex flex-col justify-between">
+                          <div className="flex items-baseline justify-between gap-2 text-xs">
+                            <span className="font-semibold text-slate-300">Supply Distribution Tiers (CoinGecko)</span>
+                            <span className="text-[11px] text-slate-400">Top 40 vs. Long-Tail Holders</span>
+                          </div>
+                          <div className="my-3 flex h-4 overflow-hidden rounded-full bg-slate-800">
+                            {segs.map((s) => (
+                              <div key={s.label} style={{ width: `${Math.max(2, s.pct)}%`, backgroundColor: s.color }} title={`${s.label}: ${fmtPct(s.pct, 1)}`} />
+                            ))}
+                          </div>
+                          <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300 tabular-nums">
+                            {segs.map((s) => (
+                              <span key={s.label} className="inline-flex items-center gap-1">
+                                <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: s.color }} />
+                                <b>{s.label}</b> {fmtPct(s.pct, 1)}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {concTab === "traders" && concentration.topTraders?.available ? (() => {
+                  const spot = analyze.token.priceUsd;
+                  const isPriceOutlier = (p: number | null) =>
+                    p != null && spot != null && spot > 0 && (p > spot * 10 || p < spot * 0.1);
+                  return (
+                    <>
+                      <p className="mb-1 text-[11px] text-slate-500 sm:hidden">Swipe horizontally to see all trader columns →</p>
+                      <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Top traders table from CoinGecko Beta">
+                        <table className="w-full min-w-[760px] text-sm tabular-nums">
+                          <thead>
+                            <tr className="border-b border-slate-700 text-left text-xs uppercase text-slate-400">
+                              <th className="py-1.5 pr-2">#</th>
+                              <th className="py-1.5 pr-2">Trader wallet</th>
+                              <th className="py-1.5 pr-2 text-right">Realized PnL*</th>
+                              <th className="py-1.5 pr-2 text-right">Total Buy</th>
+                              <th className="py-1.5 pr-2 text-right">Total Sell</th>
+                              <th className="py-1.5 pr-2 text-right">Avg Buy / Sell†</th>
+                              <th className="py-1.5 text-right">Wallet Exit</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {concentration.topTraders.traders.map((tr, i) => {
+                              const zeroBuy = (tr.totalBuyUsd == null || tr.totalBuyUsd < 1) && (tr.totalSellUsd ?? 0) > 100;
+                              const buyOutlier = isPriceOutlier(tr.avgBuyPriceUsd);
+                              const sellOutlier = isPriceOutlier(tr.avgSellPriceUsd);
+                              const buyText = buyOutlier ? "outlier" : tr.avgBuyPriceUsd != null && tr.avgBuyPriceUsd > 0 ? fmtPrice(tr.avgBuyPriceUsd) : "—";
+                              const sellText = sellOutlier ? "outlier" : tr.avgSellPriceUsd != null && tr.avgSellPriceUsd > 0 ? fmtPrice(tr.avgSellPriceUsd) : "—";
+                              return (
+                                <tr key={`${tr.address}-${i}`} className="border-b border-slate-800">
+                                  <td className="py-1.5 pr-2">{i + 1}</td>
+                                  <td className="py-1.5 pr-2 mono text-xs">
+                                    <a className="text-sky-400 underline" href={tr.explorerUrl || `https://solscan.io/account/${tr.address}`} target="_blank" rel="noreferrer">{truncMint(tr.address)}</a>
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right font-bold">
+                                    {zeroBuy ? (
+                                      <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-semibold text-amber-300" title={`Raw CoinGecko realized PnL ${fmtUsdFull(tr.realizedPnlUsd)} with $0 tracked buys — likely transfer-in / airdrop / treasury sell, not trading profit.`}>
+                                        transfer-in (0 buy)
+                                      </span>
+                                    ) : (
+                                      <span className={(tr.realizedPnlUsd ?? 0) >= 0 ? "text-emerald-300" : "text-red-400"}>
+                                        {tr.realizedPnlUsd != null ? `${tr.realizedPnlUsd >= 0 ? "+" : ""}${fmtUsdFull(tr.realizedPnlUsd)}` : "—"}
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="py-1.5 pr-2 text-right text-slate-300">{fmtUsdFull(tr.totalBuyUsd)}</td>
+                                  <td className="py-1.5 pr-2 text-right text-slate-300">{fmtUsdFull(tr.totalSellUsd)}</td>
+                                  <td
+                                    className="py-1.5 pr-2 text-right text-xs text-slate-400"
+                                    title={buyOutlier || sellOutlier ? `Raw CoinGecko Beta avg price (${fmtPrice(tr.avgBuyPriceUsd)} / ${fmtPrice(tr.avgSellPriceUsd)}) differs >10× from spot (${fmtPrice(spot)}) — masked as multi-hop/arb outlier.` : undefined}
+                                  >
+                                    {buyOutlier || sellOutlier ? (
+                                      <span className="text-slate-500">— (arb/outlier)</span>
+                                    ) : (
+                                      <>{buyText} / {sellText}</>
+                                    )}
+                                  </td>
+                                  <td className="py-1.5 text-right">
+                                    <button
+                                      type="button"
+                                      onClick={() => inspectWalletFromHolder(tr.address)}
+                                      className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                                    >
+                                      Inspect →
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                      <p className="mt-2 text-xs text-slate-500">
+                        * CoinGecko <span className="mono">top_traders</span> (Beta) includes MEV/arbitrage bots and zero-cost-basis transfers; rows with $0 tracked buys are flagged as transfer-in rather than trading profit.
+                        † Average fill prices &gt;10× or &lt;0.1× live spot are masked as multi-hop/arb outliers (hover cell for raw Beta value).
+                      </p>
+                    </>
+                  );
+                })() : concentration.accounts.length > 0 ? (() => {
+                  const visibleAccounts = showAllHolders ? concentration.accounts : concentration.accounts.slice(0, 10);
+                  const hiddenAccounts = concentration.accounts.length - visibleAccounts.length;
+                  return (
                   <>
                     <div className="grid gap-3 sm:grid-cols-4">
                       {[[1, concentration.top1SharePct], [3, concentration.top3SharePct], [5, concentration.top5SharePct], [10, concentration.top10SharePct]].map(([n, v]) => (
@@ -1530,31 +1837,85 @@ export default function Dashboard() {
                         </div>
                       ))}
                     </div>
-                    <div className="mt-4 overflow-x-auto" tabIndex={0} role="region" aria-label="Holder concentration table; scroll horizontally on narrow screens">
-                      <table className="w-full text-sm tabular-nums">
-                        <thead><tr className="border-b border-slate-700 text-left text-xs uppercase text-slate-400"><th className="py-1.5 pr-2">#</th><th className="py-1.5 pr-2">{concentration.sourceKind === "coingecko-top-holders" ? "Wallet address / label" : "Token account"}</th><th className="py-1.5 pr-2">Balance</th><th className="py-1.5">Share</th></tr></thead>
+                    <p className="mb-1 mt-3 text-[11px] text-slate-500 sm:hidden">Swipe horizontally to see all holder columns →</p>
+                    <div className="mt-2 overflow-x-auto" tabIndex={0} role="region" aria-label="Holder concentration table; scroll horizontally on narrow screens">
+                      <table className="w-full min-w-[680px] text-sm tabular-nums">
+                        <thead>
+                          <tr className="border-b border-slate-700 text-left text-xs uppercase text-slate-400">
+                            <th className="py-1.5 pr-2">#</th>
+                            <th className="py-1.5 pr-2">{concentration.sourceKind === "coingecko-top-holders" ? "Wallet address / label" : "Token account"}</th>
+                            <th className="py-1.5 pr-2 text-right">Balance</th>
+                            <th className="py-1.5 pr-2 text-right">Value (USD)</th>
+                            <th className="py-1.5 pr-2 text-right">Share</th>
+                            {concentration.sourceKind === "coingecko-top-holders" && <th className="py-1.5 text-right">Forensics</th>}
+                          </tr>
+                        </thead>
                         <tbody>
-                          {concentration.accounts.map((a, i) => (
-                            <tr key={`${a.address}-${a.rank}-${i}`} className="border-b border-slate-800">
-                              <td className="py-1.5 pr-2">{a.rank || i + 1}</td>
-                              <td className="py-1.5 pr-2 mono text-xs">
-                                <a className="text-sky-400 underline" href={`https://solscan.io/account/${a.address}`} target="_blank" rel="noreferrer">{truncMint(a.address)}</a>
-                                {a.label ? <span className="ml-2 font-sans text-slate-400">{a.label}</span> : null}
-                                <span className="ml-2 font-sans text-slate-500">({a.accountType})</span>
-                              </td>
-                              <td className="py-1.5 pr-2">{fmtNum(a.uiAmount, 2)}</td>
-                              <td className="py-1.5">{a.sharePctOfSupply != null ? fmtPct(a.sharePctOfSupply) : "—"}</td>
-                            </tr>
-                          ))}
+                          {visibleAccounts.map((a, i) => {
+                            const isLp = a.label?.trim().toUpperCase() === "LP";
+                            return (
+                              <tr key={`${a.address}-${a.rank}-${i}`} className="border-b border-slate-800">
+                                <td className="py-1.5 pr-2">{a.rank || i + 1}</td>
+                                <td className="py-1.5 pr-2 mono text-xs">
+                                  <a className="text-sky-400 underline" href={`https://solscan.io/account/${a.address}`} target="_blank" rel="noreferrer">{truncMint(a.address)}</a>
+                                  {a.label ? (
+                                    <span className={`ml-2 rounded px-1.5 py-0.5 font-sans text-[10px] font-bold ${isLp ? "bg-sky-500/20 text-sky-300" : "bg-slate-700 text-slate-200"}`}>
+                                      {a.label}
+                                    </span>
+                                  ) : null}
+                                  <span className="ml-2 font-sans text-slate-500">({a.accountType})</span>
+                                </td>
+                                <td className="py-1.5 pr-2 text-right">{fmtNum(a.uiAmount, 2)}</td>
+                                <td className="py-1.5 pr-2 text-right font-semibold text-slate-200">{a.valueUsd != null ? fmtUsdFull(a.valueUsd) : "—"}</td>
+                                <td className="py-1.5 pr-2 text-right">{a.sharePctOfSupply != null ? fmtPct(a.sharePctOfSupply) : "—"}</td>
+                                {concentration.sourceKind === "coingecko-top-holders" && (
+                                  <td className="py-1.5 text-right">
+                                    {!isLp ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => inspectWalletFromHolder(a.address)}
+                                        className="rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                                      >
+                                        Inspect →
+                                      </button>
+                                    ) : (
+                                      <span className="text-[11px] text-slate-500">pool vault</span>
+                                    )}
+                                  </td>
+                                )}
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
+                    {concentration.accounts.length > 10 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllHolders((v) => !v)}
+                        className="mt-2 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:border-slate-500 hover:text-white"
+                      >
+                        {showAllHolders
+                          ? "Show top 10 holders"
+                          : `Show all ${concentration.accounts.length} CoinGecko top holders (+${hiddenAccounts} more)`}
+                      </button>
+                    )}
                   </>
-                ) : (
+                  );
+                })() : (
                   <p className="text-sm text-amber-300">Largest-account data is unavailable right now — no concentration shares are reported, not estimated.</p>
                 )}
-                <p className="mt-3 text-xs text-slate-500">{concentration.note}</p>
-                <p className="mt-1 text-xs text-slate-500">Source: {concentration.source} · Fetched {fmtDateTime(concentration.fetchedAt)}{concentration.coinGeckoLastUpdatedAt ? ` · CoinGecko updated ${fmtDateTime(concentration.coinGeckoLastUpdatedAt)}` : ""}.</p>
+                {concTab === "holders" && <p className="mt-3 text-xs text-slate-500">{concentration.note}</p>}
+                <p className="mt-1 text-xs text-slate-500">
+                  Source:{" "}
+                  {concTab === "traders"
+                    ? "CoinGecko Onchain API top_traders (Beta)"
+                    : concentration.source}
+                  {concentration.holdersChart?.available ? " · holders_chart (7d)" : ""}
+                  {concentration.tokenMeta?.available ? " · tokens/{mint}/info" : ""}
+                  {" · "}Fetched {fmtDateTime(concentration.fetchedAt)}
+                  {concTab === "holders" && concentration.coinGeckoLastUpdatedAt ? ` · CoinGecko updated ${fmtDateTime(concentration.coinGeckoLastUpdatedAt)}` : ""}.
+                </p>
                 {concentration.coinGeckoHoldersReason && (
                   <p className="mt-1 text-xs text-slate-500">CoinGecko top_holders: unavailable — {concentration.coinGeckoHoldersReason}</p>
                 )}
@@ -1583,6 +1944,9 @@ export default function Dashboard() {
               )}
               <button className="btn btn-primary" onClick={() => copy("report", reportUrl)}>{copied === "report" ? "Link copied ✓" : "Copy report link"}</button>
               <button className="btn" onClick={() => copy("x", xSummary)}>{copied === "x" ? "Summary copied ✓" : "Copy summary for X"}</button>
+              <button className="btn border-sky-500/40 text-sky-200 hover:border-sky-400" onClick={() => copy("xthread", xThread)} disabled={exitLoading || concLoading || !exit}>
+                {exitLoading || concLoading ? "Preparing X thread…" : copied === "xthread" ? "3-post X thread copied ✓" : "Copy X thread (3 posts)"}
+              </button>
               <button className="btn" onClick={() => copy("iframe", iframeSnippet)}>{copied === "iframe" ? "Embed code copied ✓" : "Copy embed <iframe>"}</button>
               <button className="btn" onClick={downloadBrief} disabled={briefBusy}>{briefBusy ? "Building…" : "⬇ Download research brief (.md)"}</button>
               <a className="btn" href={embedUrl} target="_blank" rel="noreferrer">Open embed card ↗</a>
@@ -1595,7 +1959,7 @@ export default function Dashboard() {
           <section className="card mb-6 p-4 sm:p-5 text-sm">
             <h2 className="mb-3 text-lg font-bold">Methodology &amp; sources</h2>
             <ul className="list-disc space-y-1.5 pl-5 text-slate-300">
-              <li>Price, FDV, volume, multi-pool dispersion, trades, 168h OHLCV, trending pools, and ticker search: <b>CoinGecko Onchain API</b> — <span className="mono text-xs">/onchain/networks/solana/tokens/{"{mint}"}</span>, <span className="mono text-xs">…/tokens/{"{mint}"}/pools</span>, <span className="mono text-xs">/onchain/networks/solana/pools/{"{pool}"}</span>, <span className="mono text-xs">…/trades</span>, <span className="mono text-xs">…/ohlcv/hour</span> (168h), <span className="mono text-xs">…/trending_pools</span>, and <span className="mono text-xs">/onchain/search/pools</span>. Every figure on this page carries the fetch timestamp above. Data older than 120s is flagged stale — refresh for a fresh quote.</li>
+              <li>Price, FDV, volume, multi-pool dispersion, trades, 168h OHLCV, trending pools, ticker search, holder distribution, 7d holder growth, and smart-money top traders: <b>CoinGecko Onchain API</b> — <span className="mono text-xs">/onchain/networks/solana/tokens/{"{mint}"}</span>, <span className="mono text-xs">…/info</span>, <span className="mono text-xs">…/pools</span>, <span className="mono text-xs">/pools/{"{pool}"}</span>, <span className="mono text-xs">…/trades</span>, <span className="mono text-xs">…/ohlcv/hour</span> (168h), <span className="mono text-xs">…/trending_pools</span>, <span className="mono text-xs">/search/pools</span>, <span className="mono text-xs">…/top_holders</span>, <span className="mono text-xs">…/holders_chart</span>, and <span className="mono text-xs">…/top_traders</span>. Every figure carries a live fetch timestamp; data older than 120s is flagged stale.</li>
               <li>Exit quotes: <b>Jupiter Swap API v2</b> — <span className="mono text-xs">GET /swap/v2/order</span> without a taker (quote-only, transaction: null). No wallet connection, no signing, no on-chain transaction. Quotes are not executed transactions.</li>
               <li>Estimated execution shortfall = (USD sold − USDC received) / USD sold, against the CoinGecko spot reference price at fetch time. Positive = cost; negative = price improvement (the routed quote beat the spot reference). It includes fee + routing + effective price — that is why it is larger than Jupiter&apos;s priceImpactPct, which is shown as reported for transparency.</li>
               <li>Fee: Jupiter&apos;s platform fee is already included in the quote and deducted automatically (Jupiter docs), so the fee shown is informational only and is never subtracted from the amount received. Net proceeds = USDC received (<span className="mono text-xs">totalOutputAmount</span> when present, else <span className="mono text-xs">outAmount</span>).</li>

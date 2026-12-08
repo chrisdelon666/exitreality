@@ -81,3 +81,43 @@ test("concentration caveat is exported and explicitly rejects the upper-bound cl
   assert.ok(HOLDER_OWNERSHIP_CAVEAT.includes("must not be read as an upper bound"));
   assert.ok(HOLDER_OWNERSHIP_CAVEAT.includes("program or liquidity-vault accounts"));
 });
+
+test("concentration: separates LP-labeled vaults from largestNonLpHolder for whale exit stress", async () => {
+  const data = await getConcentration(
+    "mint",
+    deps({
+      holders: {
+        available: true,
+        lastUpdatedAt: "2026-12-08T05:00:00Z",
+        reason: null,
+        holders: [
+          { rank: 1, address: "LpVault111", label: "LP", amount: "100000", percentage: 10, valueUsd: 5000000 },
+          { rank: 2, address: "WhaleWallet222", label: null, amount: "60000", percentage: 6, valueUsd: 3000000 },
+        ],
+      },
+    })
+  );
+  assert.equal(data.lpAccountCount, 1);
+  assert.equal(data.largestNonLpHolder?.address, "WhaleWallet222");
+  assert.equal(data.largestNonLpHolder?.valueUsd, 3000000);
+});
+
+test("concentration: preserves totalSupplyUi from analyze and marks transient enrichment errors incomplete", async () => {
+  const data = await getConcentration("mint", {
+    analyze: async () => ({ symbol: "TEST", name: "Test", source: "fake", totalSupplyUi: 750_000_000 } as any),
+    getTopHolders: async () => ({
+      available: true,
+      lastUpdatedAt: "2026-12-08T05:00:00Z",
+      reason: null,
+      holders: [{ rank: 1, address: "W1", label: null, amount: "100", percentage: 1, valueUsd: 500 }],
+    }),
+    getHoldersChart: async () => ({
+      available: false, days: 7, points: [], startHolders: null, endHolders: null,
+      deltaHolders: null, deltaPct: null, reason: "HTTP 429", transientError: true,
+    }),
+    getLargestAccounts: async () => null,
+    getSupply: async () => null,
+  });
+  assert.equal(data.totalSupplyUi, 750_000_000, "must preserve totalSupplyUi from single analyze RPC call");
+  assert.equal(data.complete, false, "transient enrichment error must prevent caching as complete");
+});

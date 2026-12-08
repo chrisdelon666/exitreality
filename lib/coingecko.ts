@@ -419,3 +419,196 @@ export async function cgSearchPools(query: string, limit = 8): Promise<CgDiscove
   }
   return extractDiscoveredTokens(json, limit);
 }
+
+export interface CgHoldersChartPoint {
+  t: string;
+  holders: number;
+}
+
+export interface CgHoldersChartResult {
+  available: boolean;
+  days: number;
+  points: CgHoldersChartPoint[];
+  startHolders: number | null;
+  endHolders: number | null;
+  deltaHolders: number | null;
+  deltaPct: number | null;
+  reason: string | null;
+  transientError?: boolean;
+}
+
+/**
+ * CoinGecko Onchain API (Analyst+): GET /onchain/networks/solana/tokens/{mint}/holders_chart?days=7
+ * Downsamples cleanly to at most ~48 points for crisp chart rendering; degrades gracefully on Demo.
+ */
+export async function cgGetHoldersChart(mint: string, days = 7): Promise<CgHoldersChartResult> {
+  const plan = coingeckoPlanInfo();
+  if (!plan.holdersAvailable) {
+    return {
+      available: false,
+      days,
+      points: [],
+      startHolders: null,
+      endHolders: null,
+      deltaHolders: null,
+      deltaPct: null,
+      reason: "CoinGecko holders_chart requires Analyst plan or above",
+    };
+  }
+  try {
+    const { status, json } = await cgFetch(
+      `/onchain/networks/solana/tokens/${mint}/holders_chart?days=${Math.max(1, Math.min(30, days))}`
+    );
+    const raw = json?.data?.attributes?.token_holders_list;
+    if (status !== 200 || !Array.isArray(raw) || raw.length === 0) {
+      return {
+        available: false,
+        days,
+        points: [],
+        startHolders: null,
+        endHolders: null,
+        deltaHolders: null,
+        deltaPct: null,
+        reason: `CoinGecko holders_chart unavailable (HTTP ${status})`,
+        transientError: status === 429 || status >= 500,
+      };
+    }
+    const cleaned: CgHoldersChartPoint[] = raw
+      .map((row: any) =>
+        Array.isArray(row) && row.length >= 2 && Number.isFinite(Number(row[1]))
+          ? { t: String(row[0]), holders: Number(row[1]) }
+          : null
+      )
+      .filter((x: CgHoldersChartPoint | null): x is CgHoldersChartPoint => x != null);
+    if (cleaned.length === 0) {
+      return { available: false, days, points: [], startHolders: null, endHolders: null, deltaHolders: null, deltaPct: null, reason: "No numeric holder chart points returned" };
+    }
+    const startHolders = cleaned[0].holders;
+    const endHolders = cleaned[cleaned.length - 1].holders;
+    const deltaHolders = endHolders - startHolders;
+    const deltaPct = startHolders > 0 ? (deltaHolders / startHolders) * 100 : null;
+    // Downsample evenly to <= 48 points while preserving exact first & last points
+    const maxPts = 48;
+    let points = cleaned;
+    if (cleaned.length > maxPts) {
+      const step = (cleaned.length - 1) / (maxPts - 1);
+      points = Array.from({ length: maxPts }, (_, i) => cleaned[Math.round(i * step)]);
+    }
+    return { available: true, days, points, startHolders, endHolders, deltaHolders, deltaPct, reason: null };
+  } catch (e) {
+    return {
+      available: false,
+      days,
+      points: [],
+      startHolders: null,
+      endHolders: null,
+      deltaHolders: null,
+      deltaPct: null,
+      reason: e instanceof Error ? e.message : "holders_chart request failed",
+      transientError: true,
+    };
+  }
+}
+
+export interface CgTopTrader {
+  address: string;
+  realizedPnlUsd: number | null;
+  unrealizedPnlUsd: number | null;
+  totalBuyUsd: number | null;
+  totalSellUsd: number | null;
+  totalBuyCount: number | null;
+  totalSellCount: number | null;
+  avgBuyPriceUsd: number | null;
+  avgSellPriceUsd: number | null;
+  explorerUrl: string | null;
+}
+
+export interface CgTopTradersResult {
+  available: boolean;
+  traders: CgTopTrader[];
+  reason: string | null;
+  transientError?: boolean;
+}
+
+/**
+ * CoinGecko Onchain API (Analyst+): GET /onchain/networks/solana/tokens/{mint}/top_traders?traders=10
+ */
+export async function cgGetTopTraders(mint: string, limit = 10): Promise<CgTopTradersResult> {
+  const plan = coingeckoPlanInfo();
+  if (!plan.holdersAvailable) {
+    return { available: false, traders: [], reason: "CoinGecko top_traders requires Analyst plan or above" };
+  }
+  try {
+    const n = Math.max(1, Math.min(20, Math.floor(limit)));
+    const { status, json } = await cgFetch(
+      `/onchain/networks/solana/tokens/${mint}/top_traders?traders=${n}`
+    );
+    const list = json?.data?.attributes?.traders;
+    if (status !== 200 || !Array.isArray(list)) {
+      return { available: false, traders: [], reason: `CoinGecko top_traders unavailable (HTTP ${status})`, transientError: status === 429 || status >= 500 };
+    }
+    return {
+      available: true,
+      traders: list.slice(0, n).map((t: any) => ({
+        address: String(t.address ?? ""),
+        realizedPnlUsd: num(t.realized_pnl_usd),
+        unrealizedPnlUsd: num(t.unrealized_pnl_usd),
+        totalBuyUsd: num(t.total_buy_usd),
+        totalSellUsd: num(t.total_sell_usd),
+        totalBuyCount: num(t.total_buy_count),
+        totalSellCount: num(t.total_sell_count),
+        avgBuyPriceUsd: num(t.average_buy_price_usd),
+        avgSellPriceUsd: num(t.average_sell_price_usd),
+        explorerUrl: typeof t.explorer_url === "string" ? t.explorer_url : null,
+      })),
+      reason: null,
+    };
+  } catch (e) {
+    return { available: false, traders: [], reason: e instanceof Error ? e.message : "top_traders request failed", transientError: true };
+  }
+}
+
+export interface CgTokenMetaInfo {
+  available: boolean;
+  gtScore: number | null;
+  holderCount: number | null;
+  distribution: {
+    top10Pct: number | null;
+    rank11To20Pct: number | null;
+    rank21To40Pct: number | null;
+    restPct: number | null;
+  } | null;
+  lastUpdatedAt: string | null;
+  transientError?: boolean;
+}
+
+/**
+ * CoinGecko Onchain API: GET /onchain/networks/solana/tokens/{mint}/info
+ * Surfaces GT Score, total holder count, and holder tier distribution (top 10 / 11-20 / 21-40 / rest).
+ */
+export async function cgGetTokenInfo(mint: string): Promise<CgTokenMetaInfo> {
+  try {
+    const { status, json } = await cgFetch(`/onchain/networks/solana/tokens/${mint}/info`);
+    const a = json?.data?.attributes;
+    if (status !== 200 || !a) {
+      return { available: false, gtScore: null, holderCount: null, distribution: null, lastUpdatedAt: null, transientError: status === 429 || status >= 500 };
+    }
+    const dist = a.holders?.distribution_percentage;
+    return {
+      available: true,
+      gtScore: num(a.gt_score),
+      holderCount: num(a.holders?.count),
+      distribution: dist
+        ? {
+            top10Pct: num(dist.top_10),
+            rank11To20Pct: num(dist["11_20"]),
+            rank21To40Pct: num(dist["21_40"]),
+            restPct: num(dist.rest),
+          }
+        : null,
+      lastUpdatedAt: a.holders?.last_updated ?? null,
+    };
+  } catch {
+    return { available: false, gtScore: null, holderCount: null, distribution: null, lastUpdatedAt: null, transientError: true };
+  }
+}

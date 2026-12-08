@@ -2,7 +2,7 @@
 
 import { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
-import { DEFAULT_MINT, KNOWN_TOKENS, isValidMint } from "@/lib/tokens";
+import { DEFAULT_MINT, KNOWN_TOKENS, SOLANA_RWA_TOKENS, isValidMint } from "@/lib/tokens";
 import {
   fmtUsd,
   fmtPct,
@@ -13,6 +13,7 @@ import {
   shortfallTone,
   shortfallLabel,
 } from "@/lib/math";
+import { computeExitIntelligence } from "@/lib/fragility";
 
 function fmtShortfall(p: number): string {
   return (p > 0 ? "+" : "") + fmtPct(p);
@@ -60,7 +61,7 @@ function ReportInner() {
         const [a, e, c] = await Promise.all([
           fetch(`/api/analyze?${qs.toString()}`).then((r) => r.json()),
           fetch(`/api/exit?${new URLSearchParams({ mint, sizes: "1000,10000,50000" }).toString()}`).then((r) => r.json()),
-          fetch(`/api/concentration?${qs.toString()}`).then((r) => r.json()).catch(() => null),
+          fetch(`/api/concentration?${qs.toString()}&lite=1`).then((r) => r.json()).catch(() => null),
         ]);
         if (!active) return;
         if (a.error) throw new Error(a.error);
@@ -68,8 +69,13 @@ function ReportInner() {
         setAnalyze(a.data);
         setExit(e.data);
         if (c?.data) setConcentration(c.data);
-        // Comparison loads separately (slower: 9 live quotes).
-        fetch(`/api/compare?${new URLSearchParams({ mints: KNOWN_TOKENS.map((t) => t.mint).join(","), sizes: "1000,10000,50000" }).toString()}`)
+        const isRwa = SOLANA_RWA_TOKENS.some((t) => t.mint === mint);
+        const peerMints = isRwa
+          ? SOLANA_RWA_TOKENS.slice(0, 3).map((t) => t.mint)
+          : KNOWN_TOKENS.some((t) => t.mint === mint)
+          ? KNOWN_TOKENS.map((t) => t.mint)
+          : [mint, KNOWN_TOKENS[1].mint, KNOWN_TOKENS[2].mint];
+        fetch(`/api/compare?${new URLSearchParams({ mints: peerMints.join(","), sizes: "1000,10000,50000" }).toString()}`)
           .then((r) => r.json())
           .then((j) => { if (active && j.data) setCompare(j.data); })
           .catch(() => undefined);
@@ -118,12 +124,12 @@ function ReportInner() {
 
   return (
     <main className="mx-auto max-w-3xl px-4 py-8">
-      <div className="no-print mb-4 flex flex-wrap gap-2">
-        <a className="btn" href={`/?${new URLSearchParams({ mint }).toString()}`}>← Back to dashboard</a>
-        <button className="btn" onClick={() => window.print()}>Print / save PDF</button>
-        <button className="btn btn-primary" onClick={() => copy("link", url)}>{copied === "link" ? "Link copied ✓" : "Copy report link"}</button>
-        <button className="btn" onClick={() => copy("x", summary)}>{copied === "x" ? "Summary copied ✓" : "Copy summary for X"}</button>
-        <button className="btn" onClick={downloadBrief} disabled={briefBusy}>{briefBusy ? "Building…" : "⬇ Research brief (.md)"}</button>
+      <div className="no-print mb-4 flex flex-wrap items-center gap-1.5">
+        <a className="btn !min-h-9 !px-3 !py-1.5 text-xs" href={`/?${new URLSearchParams({ mint }).toString()}`}>← Dashboard</a>
+        <button className="btn !min-h-9 !px-3 !py-1.5 text-xs" onClick={() => window.print()}>Print / PDF</button>
+        <button className="btn btn-primary !min-h-9 !px-3 !py-1.5 text-xs" onClick={() => copy("link", url)}>{copied === "link" ? "Link copied ✓" : "Copy link"}</button>
+        <button className="btn !min-h-9 !px-3 !py-1.5 text-xs" onClick={() => copy("x", summary)}>{copied === "x" ? "Summary copied ✓" : "Copy for X"}</button>
+        <button className="btn !min-h-9 !px-3 !py-1.5 text-xs" onClick={downloadBrief} disabled={briefBusy}>{briefBusy ? "Building…" : "⬇ Brief (.md)"}</button>
       </div>
 
       <div className="card p-6">
@@ -147,15 +153,38 @@ function ReportInner() {
         {loading && <div className="mt-6 space-y-3"><div className="skeleton h-6 w-2/3" /><div className="skeleton h-24 w-full" /></div>}
         {error && <p className="mt-6 font-semibold text-red-300">Could not load live data: {error}. No numbers were fabricated.</p>}
 
-        {analyze && exit && (
+        {analyze && exit && (() => {
+          const intel = computeExitIntelligence(analyze.token.fdvUsd, exit.ladder, exit.rows, analyze.topPool?.reserveUsd ?? null);
+          const frag = analyze.fragility;
+          const auth = analyze.authorities;
+          return (
           <>
-            <h2 className="mt-6 text-lg font-bold">Market snapshot (live)</h2>
+            <h2 className="mt-6 text-lg font-bold">Exit Reality Intelligence &amp; Market Snapshot (live)</h2>
             <dl className="mt-2 grid grid-cols-2 gap-2 text-sm sm:grid-cols-3">
+              <div className="rounded-lg border border-emerald-500/30 bg-slate-800/70 p-3">
+                <dt className="text-xs text-emerald-300">Paper-to-Exit Multiple (≤5%)</dt>
+                <dd className="text-lg font-black tabular-nums text-emerald-300">
+                  {intel.paperToExitMultiple != null ? `${intel.paperToExitIsUpperBound ? "≤ " : ""}${Math.round(intel.paperToExitMultiple).toLocaleString()}×` : "—"}
+                </dd>
+              </div>
+              <div className="rounded-lg bg-slate-800/60 p-3">
+                <dt className="text-xs text-slate-400">Multi-Pool Depth &amp; HHI</dt>
+                <dd className="text-lg font-bold tabular-nums">
+                  {frag && frag.poolCount > 0 ? `$${Math.round(frag.totalTrackedReserveUsd).toLocaleString("en-US")}` : "—"}
+                </dd>
+                {frag?.poolHhi != null && <p className="text-[11px] text-slate-400">{frag.poolCount} pools · HHI {frag.poolHhi.toLocaleString()}</p>}
+              </div>
+              <div className="rounded-lg bg-slate-800/60 p-3">
+                <dt className="text-xs text-slate-400">On-Chain Authorities</dt>
+                <dd className="text-sm font-bold">
+                  {auth ? `${auth.program === "spl-token-2022" ? "Token-2022" : "SPL"} · Mint ${auth.mintAuthorityRevoked ? "Revoked" : "Active"} · Freeze ${auth.freezeAuthorityRevoked ? "Revoked" : "Active"}` : "—"}
+                </dd>
+              </div>
               <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">Price</dt><dd className="text-lg font-bold tabular-nums">{fmtPrice(analyze.token.priceUsd)}</dd></div>
-              <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">FDV</dt><dd className="text-lg font-bold">${Number(analyze.token.fdvUsd ?? 0).toLocaleString("en-US",{maximumFractionDigits:0})}</dd></div>
-              <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">24h volume</dt><dd className="text-lg font-bold">${Number(analyze.token.volume24hUsd ?? 0).toLocaleString("en-US",{maximumFractionDigits:0})}</dd></div>
+              <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">FDV</dt><dd className="text-lg font-bold">{analyze.token.fdvUsd != null ? `$${Number(analyze.token.fdvUsd).toLocaleString("en-US",{maximumFractionDigits:0})}` : "—"}</dd></div>
+              <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">24h volume</dt><dd className="text-lg font-bold">{analyze.token.volume24hUsd != null ? `$${Number(analyze.token.volume24hUsd).toLocaleString("en-US",{maximumFractionDigits:0})}` : "—"}</dd></div>
               <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">Top pool</dt><dd className="text-lg font-bold">{analyze.topPool?.name ?? "—"}</dd></div>
-              <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">Top pool reserve</dt><dd className="text-lg font-bold">${Number(analyze.topPool?.reserveUsd ?? 0).toLocaleString("en-US",{maximumFractionDigits:0})}</dd></div>
+              <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">Top pool reserve</dt><dd className="text-lg font-bold">{analyze.topPool?.reserveUsd != null ? `$${Number(analyze.topPool.reserveUsd).toLocaleString("en-US",{maximumFractionDigits:0})}` : "—"}</dd></div>
               <div className="rounded-lg bg-slate-800/60 p-3"><dt className="text-xs text-slate-400">Locked liquidity</dt><dd className="text-lg font-bold">{analyze.topPool?.lockedLiquidityPct != null ? fmtPct(analyze.topPool.lockedLiquidityPct, analyze.topPool.lockedLiquidityPct > 0 && analyze.topPool.lockedLiquidityPct < 0.01 ? 4 : 2) : "—"}</dd></div>
             </dl>
             <p className="mt-2 text-xs text-slate-500">
@@ -178,6 +207,12 @@ function ReportInner() {
                     <td className={`whitespace-nowrap py-2 font-bold ${shortfallClass(r.executionShortfallPct)}`}>{fmtShortfall(r.executionShortfallPct)} <span className="text-xs font-normal text-slate-500">({shortfallLabel(r.executionShortfallPct)})</span></td>
                     <td className="whitespace-nowrap py-2 pr-8">{r.feeBps} bps (info only)</td>
                     <td className="border-l border-slate-800 py-2 pl-6 text-left">{r.router ?? "—"}</td>
+                  </tr>
+                ))}
+                {(exit.unquotableSizes ?? []).map((u: any) => (
+                  <tr key={`unq-${u.sizeUsd}`} className="border-b border-slate-800 text-amber-300">
+                    <td className="whitespace-nowrap py-2 font-bold">{fmtUsd(u.sizeUsd, 0)}</td>
+                    <td colSpan={4} className="py-2 text-left text-xs">No Jupiter route — exceeds available liquidity ({u.reason})</td>
                   </tr>
                 ))}
               </tbody>
@@ -252,7 +287,8 @@ function ReportInner() {
               Built for the CoinGecko × Superteam Long Tail hackathon.
             </p>
           </>
-        )}
+          );
+        })()}
       </div>
     </main>
   );

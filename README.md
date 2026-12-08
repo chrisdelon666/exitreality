@@ -10,9 +10,9 @@ Built for the **CoinGecko × Superteam Long Tail hackathon** (Analytics, Data & 
 - **Public Repository:** https://github.com/chrisdelon666/exitreality
 - **Demo Video (2:29):** https://youtu.be/1J3hRTPPdcc
 
-## Preview & Live Production Screenshots (v2.1)
+## Preview & Live Production Screenshots (v2.2)
 
-![ExitReality v2.1 Live Demo Preview](docs/media/exitreality-demo-preview.gif)
+![ExitReality v2.2 Live Demo Preview](docs/media/exitreality-demo-preview.gif)
 
 | CoinGecko Discovery, RWAs & Exit Reality Intelligence (`/`) | Interactive Exit Liquidity Curve & Unified Stress Slider |
 |---|---|
@@ -59,7 +59,8 @@ bash scripts/test-acceptance.sh   # build + prod server + HTTP checks, writes te
 - **Exit Reality Intelligence Hero Diagnosis (`lib/fragility.ts`)**: instant **Paper-to-Exit Multiple** (`FDV ÷ ≤5% exit capacity`, preserving `≤ Nx` / `≥ X%` bounds whenever capped), **Multi-Pool Tracked Depth & Venue HHI** across up to 20 CoinGecko pools, **Routing Advantage / Routed Shortfall** vs. single-pool `x·y=k` model, and **Unlocked Top-Pool Exposure / Top-Pool Locked Share** alongside single-RPC SPL / Token-2022 mint & freeze authority + extension inspection (`transferFeeConfig`, `permanentDelegate`).
 - **Interactive SVG Exit Liquidity Curve & Unified Stress Slider**: plots live Jupiter v2 probe quotes (`$250` → `$200,000`) on a routed-anchored Y-axis against a clipped single-pool `x·y=k` curve (with explicit overflow disclosure), hover tooltips, log-space stress slider, exact USD input, inline `LIVE QUOTE` verification, and per-size fault isolation so thin-LP trending pools disclose unquotable sizes cleanly instead of crashing.
 - **Multi-Pool Venue Fragility & 7-Day (`168h`) OHLCV Regime Chart**: stacked DEX reserve distribution bar, top-6 pool breakdown table, `24h Vol/LP` turnover ratio, and toggleable `24h / 7d` price area + volume histogram with realized daily volatility (`σ`) and 7-day drawdown.
-- **1-Click `1200×630` Shareable PNG Card & Social Open Graph**: pure client-side Canvas exporter rendering an X/Substack-ready data story graphic with Paper-to-Exit Multiple, live `$1k / $10k / $50k` proceeds, mini exit curve, unlocked-LP warning, UTC timestamp, and `Data by CoinGecko API` attribution, paired with static `app/opengraph-image.png` social previews.
+- **Whale Exit Stress Test, 7d Holder Growth & Sanitized Top Traders (`lib/concentration.ts`)**: combines CoinGecko Analyst `top_holders` (up to 20 wallets with USD values & `LP` labels), `holders_chart` (7-day holder count trajectory), `tokens/{mint}/info` (GT Score & 4-tier supply distribution), and `top_traders` (Beta — with spot-price outlier masking and `$0`-buy `transfer-in` badges) to compute `#1 non-LP-labeled address ÷ ≤5% Jupiter exit capacity` with 1-click **`Inspect whale wallet →`** forensics. Automatic graceful fallback to Solana RPC `getTokenLargestAccounts` on Demo keys.
+- **1-Click `1200×630` Shareable PNG Card, 3-Post X Thread & Social Open Graph**: pure client-side Canvas exporter rendering an X/Substack-ready graphic, 1-click **3-post forensic X thread copy**, static `app/opengraph-image.png`, synced `/report` & `/embed` (`?lite=1` quota-safe), and 8-section Markdown research brief (`/api/brief?format=md`).
 - **Dashboard `/`** (default token STONK, tabbed Core / xStocks RWAs / Trending + live search): live price, FDV, 24h volume, top-pool reserve, locked-liquidity %, pool age, 24h buy/sell balance, recent trades (with Solscan links), and 1-click sample Solana wallet preset.
 - **Exit simulation**: Jupiter Swap API v2 quote-only simulation for $1,000 / $10,000 / $50,000 — tokens sold, net proceeds, estimated execution shortfall, platform fee, effective price, Jupiter's own `priceImpactPct`, and a single-pool x·y=k model estimate for contrast (with explicit disclosure rows for any size that exceeds available pool liquidity).
 - **Exit ladder**: max single sell that keeps estimated execution shortfall ≤ 1% / ≤ 2% / ≤ 5% / ≤ 10%, from bounded live probe quotes (grid $250 / $1k / $5k / $25k / $100k, + $200k only if $100k still fits 10%) with one verification quote per bracketed threshold. Capped entries are reported as “at least” the largest tested size.
@@ -107,15 +108,17 @@ scripts/test-acceptance.sh      Build + prod server + HTTP checks
 
 ## How CoinGecko API is used
 
-CoinGecko's Onchain API is the core market-data backbone across **9 live CoinGecko Onchain endpoints** (8 Demo-compatible endpoints + live Analyst/Pro `top_holders` with automatic RPC fallback):
+CoinGecko's Onchain API is the core market-data backbone across **12 live CoinGecko Onchain endpoints** (9 Demo-compatible endpoints + 3 live Analyst/Pro analytics endpoints, all with automatic graceful Demo/RPC fallback):
 - `GET /onchain/networks/solana/trending_pools` — live trending Solana long-tail discovery strip (`/api/discover`).
 - `GET /onchain/search/pools` — live Solana token/pool lookup by ticker, name, or address (`/api/discover?q=...`).
-- `GET /onchain/networks/solana/tokens/{mint}` — live spot reference price (sizing every exit quote), FDV, market cap, 24h volume, and token decimals cross-checked against Solana RPC.
+- `GET /onchain/networks/solana/tokens/{mint}` and `…/tokens/{mint}/info` — live spot reference price, FDV, market cap, 24h volume, decimals cross-checked against Solana RPC, CoinGecko GT Score, total holder count, and 4-tier supply distribution (`top_10 / 11–20 / 21–40 / rest`).
 - `GET /onchain/networks/solana/tokens/multi/{addresses}` — batched multi-mint pricing/metadata for read-only Solana wallet scans (up to 100 mints in chunked requests; 30/batch on Demo, 50/batch on Analyst/Pro).
 - `GET /onchain/networks/solana/tokens/{mint}/pools` and `/onchain/networks/solana/pools/{pool}` — full multi-pool liquidity depth (up to 20 pools across Orca, Meteora, Raydium CLMM, PumpSwap, etc.) driving venue HHI concentration, unlocked top-pool pull stress exposure, `24h Vol/LP` turnover, DEX relationship extraction, pool age, buy/sell imbalance, and `locked_liquidity_percentage` risk flagging.
 - `GET /onchain/networks/solana/pools/{pool}/trades` and `/ohlcv/hour?limit=168` — live recent swaps and 7-day (168h) price + volume candles powering realized volatility and drawdown regime metrics.
-- `GET /onchain/networks/solana/tokens/{mint}/top_holders` — live Analyst/Pro holder concentration returning up to **40 Solana wallet addresses with labels (e.g., `LP`) and USD values** (`COINGECKO_API_PLAN=pro`), with automatic transparent fallback to Solana RPC `getTokenLargestAccounts` on Demo keys.
-- All CoinGecko API calls run strictly server-side inside Next.js Route Handlers with complete-only TTL caching, and linked **“Data by CoinGecko API”** attribution is shown on `/`, `/report`, `/embed`, exported Markdown research briefs, and exported `1200×630` PNG share cards.
+- `GET /onchain/networks/solana/tokens/{mint}/top_holders` — live Analyst/Pro holder concentration returning top Solana wallet addresses with labels (`LP`) and USD values (`COINGECKO_API_PLAN=pro`), powering the Whale Exit Stress Test with automatic fallback to Solana RPC `getTokenLargestAccounts` on Demo keys.
+- `GET /onchain/networks/solana/tokens/{mint}/holders_chart?days=7` — 7-day holder count growth sparkline & percentage delta (Analyst+; omitted gracefully on Demo).
+- `GET /onchain/networks/solana/tokens/{mint}/top_traders?traders=10` — top wallet traders by realized PnL and buy/sell volume (Analyst+ Beta; applies spot-price outlier masking and `$0`-buy transfer-in badges for quant integrity).
+- All CoinGecko API calls run strictly server-side inside Next.js Route Handlers with complete-only TTL caching (`?lite=1` on `/embed` and `/report` to avoid redundant enrichment calls), and linked **“Data by CoinGecko API”** attribution is shown on `/`, `/report`, `/embed`, exported Markdown research briefs, and exported `1200×630` PNG share cards.
 
 ## How Solana is used
 
@@ -127,7 +130,7 @@ CoinGecko's Onchain API is the core market-data backbone across **9 live CoinGec
 
 | Source | Endpoints |
 |---|---|
-| CoinGecko Onchain API (Analyst/Pro or Demo) | `/onchain/networks/solana/tokens/{mint}`, `…/tokens/multi/{addresses}`, `…/tokens/{mint}/pools`, `/onchain/networks/solana/pools/{pool}`, `…/pools/{pool}/trades`, `…/pools/{pool}/ohlcv/hour` (168h/7d), `…/trending_pools`, `/onchain/search/pools`, `…/tokens/{mint}/top_holders` (Analyst+; up to 40 labeled Solana wallets) |
+| CoinGecko Onchain API (Analyst/Pro or Demo) | `/tokens/{mint}`, `…/tokens/{mint}/info`, `…/tokens/multi/{addresses}`, `…/tokens/{mint}/pools`, `/pools/{pool}`, `…/pools/{pool}/trades`, `…/pools/{pool}/ohlcv/hour` (168h/7d), `…/trending_pools`, `/onchain/search/pools`, plus Analyst+ `…/top_holders`, `…/holders_chart?days=7`, and `…/top_traders` (Beta) |
 | Jupiter Swap API v2 | `GET /swap/v2/order` **without `taker`** (quote-only, `transaction: null`); optional `x-api-key` |
 | Solana JSON-RPC (public or provider) | `getAccountInfo(jsonParsed)` (decimals + SPL / Token-2022 authorities & extensions; `getTokenSupply` fallback), `getTokenLargestAccounts` (concentration fallback), `getTokenAccountsByOwner` (wallet holdings, classic + Token-2022) |
 

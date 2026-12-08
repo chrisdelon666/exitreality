@@ -7,20 +7,22 @@ export const dynamic = "force-dynamic";
 
 export async function GET(req: Request) {
   const fetchedAt = new Date().toISOString();
-  const mint = new URL(req.url).searchParams.get("mint") || DEFAULT_MINT;
+  const url = new URL(req.url);
+  const mint = url.searchParams.get("mint") || DEFAULT_MINT;
+  const lite = url.searchParams.get("lite") === "1";
   if (!isValidMint(mint)) {
     return NextResponse.json(
       { error: "Invalid Solana mint address", source: "exitreality", fetchedAt },
       { status: 400 }
     );
   }
-  const key = `concentration:${mint}`;
+  const key = `concentration:${mint}:${lite ? "lite" : "full"}`;
   const cached = cacheGet<any>(key);
   if (cached.hit) {
     return NextResponse.json({ data: cached.data, source: cached.data.source, fetchedAt, cacheHit: true });
   }
   try {
-    const data = await getConcentration(mint);
+    const data = await getConcentration(mint, {}, { lite });
     cacheSet(key, data, { complete: data.complete });
     return NextResponse.json({ data, source: data.source, fetchedAt: data.fetchedAt, cacheHit: false });
   } catch (e) {

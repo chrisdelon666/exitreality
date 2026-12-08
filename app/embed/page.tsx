@@ -54,7 +54,7 @@ function EmbedInner() {
         setData(j.data);
       })
       .catch((e) => { if (active) setError(e instanceof Error ? e.message : "Failed to load"); });
-    fetch(`/api/concentration?${qs.toString()}`)
+    fetch(`/api/concentration?${qs.toString()}&lite=1`)
       .then((r) => r.json())
       .then((j) => { if (active && j.data) setConcentration(j.data); })
       .catch(() => undefined);
@@ -95,7 +95,9 @@ function EmbedInner() {
             </div>
             <p className="mt-1 text-xs text-slate-400">
               FDV {data.fdvUsd != null ? fmtUsd(data.fdvUsd, 0) : "—"} · 24h vol {data.volume24hUsd != null ? fmtUsd(data.volume24hUsd, 0) : "—"}
-              {data.topPool ? ` · Top pool ${data.topPool.name}: reserve ${fmtUsd(data.topPool.reserveUsd ?? 0, 0)}` : ""}
+              {data.topPool ? ` · Top pool ${data.topPool.name}: ${fmtUsd(data.topPool.reserveUsd ?? 0, 0)}` : ""}
+              {data.intel?.paperToExitMultiple != null ? ` · Paper-to-Exit (≤5%): ${data.intel.paperToExitIsUpperBound ? "≤" : ""}${Math.round(data.intel.paperToExitMultiple).toLocaleString()}×` : ""}
+              {data.fragility?.poolHhi != null ? ` · ${data.fragility.poolCount} pools (HHI ${data.fragility.poolHhi.toLocaleString()})` : ""}
             </p>
 
             <div className="mt-4 grid grid-cols-1 gap-2 text-center sm:grid-cols-3">
@@ -104,6 +106,13 @@ function EmbedInner() {
                   <p className="text-xs text-slate-400">Sell {fmtUsd(r.sizeUsd, 0)}</p>
                   <p className="mt-0.5 text-base font-black text-emerald-300 tabular-nums">{fmtUsd(r.outUsd)}</p>
                   <p className={`text-xs font-bold ${shortfallClass(r.executionShortfallPct)}`}>{fmtShortfall(r.executionShortfallPct)} {shortfallLabel(r.executionShortfallPct)}</p>
+                </div>
+              ))}
+              {(data.unquotableSizes ?? []).map((u: any) => (
+                <div key={`unq-${u.sizeUsd}`} className="rounded-xl bg-slate-800/60 p-3">
+                  <p className="text-xs text-slate-400">Sell {fmtUsd(u.sizeUsd, 0)}</p>
+                  <p className="mt-0.5 text-sm font-bold text-amber-300">No route</p>
+                  <p className="text-[11px] text-slate-500">Exceeds pool LP</p>
                 </div>
               ))}
             </div>

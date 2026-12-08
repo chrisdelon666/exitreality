@@ -44,6 +44,8 @@ export interface AnalyzeData {
   regime: MarketRegimeSummary;
   /** On-chain SPL / Token-2022 mint & freeze authorities from Solana RPC getAccountInfo. */
   authorities: MintAuthorities | null;
+  /** On-chain UI total supply from Solana RPC getAccountInfo / getTokenSupply. */
+  totalSupplyUi?: number | null;
   /** Capability of the configured plan, not proof that this token has holder data. */
   holdersAvailable: boolean;
   holdersPlan: "demo" | "pro";
@@ -103,8 +105,12 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
   // Single RPC call getAccountInfo(jsonParsed) returns decimals + authorities;
   // fall back to getTokenSupply only if getAccountInfo omits decimals.
   const mintInfo = await rpcGetMintInfo(mint).catch(() => null);
-  const rpcDecimals =
-    mintInfo?.decimals ?? (await rpcGetTokenSupply(mint).catch(() => null))?.decimals ?? null;
+  const supplyFallback =
+    mintInfo?.decimals == null || mintInfo?.uiAmount == null
+      ? await rpcGetTokenSupply(mint).catch(() => null)
+      : null;
+  const rpcDecimals = mintInfo?.decimals ?? supplyFallback?.decimals ?? null;
+  const totalSupplyUi = mintInfo?.uiAmount ?? supplyFallback?.uiAmount ?? null;
   const authorities = mintInfo?.authorities ?? null;
   const plan = coingeckoPlanInfo();
   const known = knownToken(mint);
@@ -130,6 +136,7 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
     fragility,
     regime,
     authorities,
+    totalSupplyUi,
     holdersAvailable: plan.holdersAvailable,
     holdersPlan: plan.plan,
     complete,
