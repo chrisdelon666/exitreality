@@ -14,7 +14,7 @@ import {
   type CgOhlcvPoint,
   UpstreamError,
 } from "./coingecko";
-import { rpcGetTokenSupply } from "./solana";
+import { rpcGetMintInfo, rpcGetTokenSupply, type MintAuthorities } from "./solana";
 import { knownToken } from "./tokens";
 import { resolveDecimals } from "./math";
 import {
@@ -42,6 +42,8 @@ export interface AnalyzeData {
   fragility: PoolFragilitySummary;
   /** 7-day (168h) CoinGecko OHLCV volatility, drawdown, and regime metrics. */
   regime: MarketRegimeSummary;
+  /** On-chain SPL / Token-2022 mint & freeze authorities from Solana RPC getAccountInfo. */
+  authorities: MintAuthorities | null;
   /** Capability of the configured plan, not proof that this token has holder data. */
   holdersAvailable: boolean;
   holdersPlan: "demo" | "pro";
@@ -98,10 +100,15 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
   const fragility = computePoolFragility(poolsWithDetail, topPool?.lockedLiquidityPct ?? null);
   const regime = computeMarketRegime(topPool?.ohlcv7d ?? []);
 
-  const rpc = await rpcGetTokenSupply(mint).catch(() => null);
+  // Single RPC call getAccountInfo(jsonParsed) returns decimals + authorities;
+  // fall back to getTokenSupply only if getAccountInfo omits decimals.
+  const mintInfo = await rpcGetMintInfo(mint).catch(() => null);
+  const rpcDecimals =
+    mintInfo?.decimals ?? (await rpcGetTokenSupply(mint).catch(() => null))?.decimals ?? null;
+  const authorities = mintInfo?.authorities ?? null;
   const plan = coingeckoPlanInfo();
   const known = knownToken(mint);
-  const resolved = resolveDecimals(token.decimals, rpc?.decimals ?? null, known?.decimals ?? null);
+  const resolved = resolveDecimals(token.decimals, rpcDecimals, known?.decimals ?? null);
   const decimals = resolved.decimals;
   const decimalsMatch = resolved.match;
 
@@ -113,7 +120,7 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
     decimals,
     decimalsSources: {
       coingecko: token.decimals,
-      solanaRpc: rpc?.decimals ?? null,
+      solanaRpc: rpcDecimals,
       known: known?.decimals ?? null,
     },
     decimalsMatch,
@@ -122,6 +129,7 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
     topPool,
     fragility,
     regime,
+    authorities,
     holdersAvailable: plan.holdersAvailable,
     holdersPlan: plan.plan,
     complete,

@@ -14,6 +14,7 @@ interface ShareCardProps {
   probes: { sizeUsd: number; executionShortfallPct: number }[];
   fragility: PoolFragilitySummary | null;
   intel: ExitIntelligenceSummary | null;
+  compact?: boolean;
 }
 
 function compactUsd(n: number | null | undefined): string {
@@ -34,6 +35,7 @@ export function ShareCardButton({
   probes,
   fragility,
   intel,
+  compact = false,
 }: ShareCardProps) {
   const [busy, setBusy] = useState(false);
 
@@ -236,12 +238,12 @@ export function ShareCardButton({
   return (
     <button
       type="button"
-      className="btn border-emerald-500/40 text-emerald-300 hover:border-emerald-400"
+      className={`btn border-emerald-500/40 text-emerald-300 hover:border-emerald-400 whitespace-nowrap ${compact ? "!min-h-9 !px-3 !py-1.5 text-xs" : ""}`}
       onClick={exportPng}
       disabled={busy || rows.length === 0}
       title="Download a 1200×630 shareable PNG card for X, newsletters, or research briefs"
     >
-      {busy ? "Rendering PNG…" : "⬇ Share Card (.png)"}
+      {busy ? "Rendering…" : compact ? "⬇ Share PNG" : "⬇ Share Card (.png)"}
     </button>
   );
 }

@@ -75,6 +75,8 @@ export interface ExitData {
   priceUsd: number;
   decimals: number;
   rows: ExitRow[];
+  /** Requested sizes that Jupiter could not route (e.g. $50k on a thin $15k-LP token). */
+  unquotableSizes: { sizeUsd: number; reason: string }[];
   ladder: LadderEntry[];
   /** Live probe points the ladder was built from (grid probes only). */
   probes: { sizeUsd: number; executionShortfallPct: number }[];
@@ -161,16 +163,29 @@ export async function getExit(
     return row;
   };
 
-  // Probe ascending; stop probing larger *ladder-only* sizes once a probe's
-  // shortfall exceeds 10% — every threshold <= 10% is then bracketed (or
-  // below-minimum) and larger probes add no ladder information. Requested
-  // sizes are still quoted: they are the rows the caller asked for.
+  // Probe ascending with per-size fault isolation: on thin long-tail pools,
+  // $250/$1k/$10k may quote cleanly while $50k exceeds liquidity and returns
+  // no-route. Disclose unquotable sizes instead of failing the entire token.
   let stopped = false;
+  let lastErr: unknown = null;
+  const unquotableSizes: { sizeUsd: number; reason: string }[] = [];
   for (const size of grid) {
     if (stopped && !sizes.includes(size)) continue;
-    const row = await quoteOne(size);
-    quotes.set(size, row);
-    if (row.executionShortfallPct > LADDER_STOP_SHORTFALL_PCT) stopped = true;
+    try {
+      const row = await quoteOne(size);
+      quotes.set(size, row);
+      if (row.executionShortfallPct > LADDER_STOP_SHORTFALL_PCT) stopped = true;
+    } catch (err) {
+      lastErr = err;
+      stopped = true;
+      if (sizes.includes(size)) {
+        const msg = err instanceof Error ? err.message : "No Jupiter route for this size";
+        unquotableSizes.push({ sizeUsd: size, reason: msg });
+      }
+    }
+  }
+  if (quotes.size === 0) {
+    throw lastErr instanceof Error ? lastErr : new Error("No Jupiter route available for this token");
   }
 
   // Conditional extra probe: $200k only if the $100k probe still satisfies
@@ -182,8 +197,12 @@ export async function getExit(
     hundredK.executionShortfallPct <= LADDER_STOP_SHORTFALL_PCT &&
     !stopped
   ) {
-    const row = await quoteOne(LADDER_EXTRA_SIZE);
-    quotes.set(LADDER_EXTRA_SIZE, row);
+    try {
+      const row = await quoteOne(LADDER_EXTRA_SIZE);
+      quotes.set(LADDER_EXTRA_SIZE, row);
+    } catch {
+      /* $200k extra probe unavailable — keep $100k as largest tested size */
+    }
   }
 
   const rows = sizes.map((s) => quotes.get(s)!).filter(Boolean);
@@ -246,8 +265,12 @@ export async function getExit(
       if (alreadyProbed != null) {
         verifiedShortfall = alreadyProbed.executionShortfallPct;
       } else {
-        const vRow = await quoteOne(estimate);
-        verifiedShortfall = vRow.executionShortfallPct;
+        try {
+          const vRow = await quoteOne(estimate);
+          verifiedShortfall = vRow.executionShortfallPct;
+        } catch {
+          verifiedShortfall = null;
+        }
       }
       if (verifiedShortfall != null && verifiedShortfall <= threshold) {
         ladder.push({
@@ -279,6 +302,7 @@ export async function getExit(
     priceUsd: price,
     decimals,
     rows,
+    unquotableSizes,
     ladder,
     probes,
     maxTestedUsd,

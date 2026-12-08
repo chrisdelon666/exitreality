@@ -108,3 +108,45 @@ test("interpolateProbeShortfall: brackets in log-size space and clamps cleanly",
   assert.equal(hi?.clamped, "above-max");
   assert.equal(hi?.shortfallPct, 4.5);
 });
+
+const { parseMintAuthorities } = await import("../lib/solana.ts");
+const { SOLANA_RWA_TOKENS, isValidMint } = await import("../lib/tokens.ts");
+
+test("authorities: parses revoked SPL token and active Token-2022 RWA authorities safely", () => {
+  const revoked = parseMintAuthorities({
+    owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    data: { program: "spl-token", parsed: { info: { mintAuthority: null, freezeAuthority: null, decimals: 9 } } },
+  });
+  assert.equal(revoked?.program, "spl-token");
+  assert.equal(revoked?.mintAuthorityRevoked, true);
+  assert.equal(revoked?.freezeAuthorityRevoked, true);
+
+  const rwa = parseMintAuthorities({
+    owner: "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    data: {
+      program: "spl-token-2022",
+      parsed: {
+        info: {
+          mintAuthority: "IssuerAuth111111111111111111111111111111111",
+          freezeAuthority: "FreezeAuth11111111111111111111111111111111",
+          decimals: 8,
+          extensions: [{ extension: "transferFeeConfig" }, { extension: "permanentDelegate" }],
+        },
+      },
+    },
+  });
+  assert.equal(rwa?.program, "spl-token-2022");
+  assert.equal(rwa?.mintAuthorityRevoked, false);
+  assert.equal(rwa?.freezeAuthorityRevoked, false);
+  assert.equal(rwa?.hasTransferFeeExtension, true);
+  assert.equal(rwa?.hasPermanentDelegateExtension, true);
+
+  assert.equal(parseMintAuthorities(null), null);
+});
+
+test("rwa presets: all Solana xStocks mints are valid 32-byte Solana addresses", () => {
+  assert.ok(SOLANA_RWA_TOKENS.length >= 4);
+  for (const t of SOLANA_RWA_TOKENS) {
+    assert.equal(isValidMint(t.mint), true, `${t.symbol} mint must be valid 32-byte base58`);
+  }
+});

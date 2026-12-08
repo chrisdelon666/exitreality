@@ -32,10 +32,37 @@ export const KNOWN_TOKENS: KnownToken[] = [
   },
 ];
 
+export const SOLANA_RWA_TOKENS: KnownToken[] = [
+  {
+    symbol: "SPYx",
+    name: "SP500 xStock (RWA)",
+    mint: "XsoCS1TfEyfFhfvj8EtZ528L3CaKBDBRqRapnBbDF2W",
+    decimals: 8,
+  },
+  {
+    symbol: "NVDAx",
+    name: "NVIDIA xStock (RWA)",
+    mint: "Xsc9qvGR1efVDFGLrVsmkzv3qi45LTBjeUKSPmx9qEh",
+    decimals: 8,
+  },
+  {
+    symbol: "TSLAx",
+    name: "Tesla xStock (RWA)",
+    mint: "XsDoVfqeBukxuZHWhdvWHBhgEHjGNst4MLodqsJHzoB",
+    decimals: 8,
+  },
+  {
+    symbol: "AAPLx",
+    name: "Apple xStock (RWA)",
+    mint: "XsbEhLAtcf6HdfpFZ5xEMdqW8nfAvcsP5bdudRLJzJp",
+    decimals: 8,
+  },
+];
+
 export const DEFAULT_MINT = KNOWN_TOKENS[0].mint;
 
 export function knownToken(mint: string): KnownToken | undefined {
-  return KNOWN_TOKENS.find((t) => t.mint === mint);
+  return KNOWN_TOKENS.find((t) => t.mint === mint) ?? SOLANA_RWA_TOKENS.find((t) => t.mint === mint);
 }
 
 const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";

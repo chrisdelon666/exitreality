@@ -49,6 +49,7 @@ export interface ExitIntelligenceSummary {
   exitableFdvPct5: number | null;
   /** Comparison of $50k single-pool x*y=k model impact vs live routed Jupiter shortfall. */
   routingAt50k: {
+    sizeUsd: number;
     routedShortfallPct: number;
     poolOnlyImpactPct: number | null;
     /** poolOnlyImpact / routedShortfall when both > 0. >1 means multi-pool routing beats top pool. */
@@ -197,6 +198,7 @@ export function computeExitIntelligence(
     const usdcDeltaVsPoolOnly =
       poolModel != null ? row50k.outUsd - poolModel.outUsd : null;
     routingAt50k = {
+      sizeUsd: row50k.sizeUsd,
       routedShortfallPct: row50k.executionShortfallPct,
       poolOnlyImpactPct: poolModel?.impactPct ?? null,
       depthMultiplier,

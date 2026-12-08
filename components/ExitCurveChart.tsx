@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { fmtPct, fmtUsd, poolOnlyEstimate, shortfallTone } from "@/lib/math";
+import { fmtPct, fmtPrice, fmtUsd, poolOnlyEstimate, shortfallLabel, shortfallTone } from "@/lib/math";
 import { interpolateProbeShortfall } from "@/lib/fragility";
 
 interface ProbePoint {
@@ -9,11 +9,25 @@ interface ProbePoint {
   executionShortfallPct: number;
 }
 
+interface CustomQuotePreview {
+  sizeUsd: number;
+  outUsd: number;
+  executionShortfallPct: number;
+  feeBps: number;
+  router: string | null;
+  effectivePriceUsd: number;
+}
+
 interface ExitCurveChartProps {
   symbol: string;
   probes: ProbePoint[];
   topPoolReserveUsd: number | null;
   onQuoteSize: (sizeUsd: number) => void;
+  customSize?: string;
+  onCustomSizeChange?: (val: string) => void;
+  customRow?: CustomQuotePreview | null;
+  customLoading?: boolean;
+  customError?: string | null;
 }
 
 function logScale(val: number, minV: number, maxV: number): number {
@@ -36,6 +50,11 @@ export function ExitCurveChart({
   probes,
   topPoolReserveUsd,
   onQuoteSize,
+  customSize,
+  onCustomSizeChange,
+  customRow,
+  customLoading,
+  customError,
 }: ExitCurveChartProps) {
   const sorted = useMemo(
     () =>
@@ -47,7 +66,7 @@ export function ExitCurveChart({
 
   const minSize = sorted[0]?.sizeUsd ?? 250;
   const maxSize = sorted[sorted.length - 1]?.sizeUsd ?? 200000;
-  const [sliderPct, setSliderPct] = useState(66); // defaults near ~$25k-$30k
+  const [sliderPct, setSliderPct] = useState(66);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const sliderUsd = useMemo(() => sliderToUsd(sliderPct, minSize, maxSize), [sliderPct, minSize, maxSize]);
@@ -60,13 +79,12 @@ export function ExitCurveChart({
   if (sorted.length < 2) return null;
 
   const W = 760;
-  const H = 250;
-  const padL = 52;
+  const H = 240;
+  const padL = 50;
   const padR = 26;
-  const padT = 18;
-  const padB = 34;
+  const padT = 22;
+  const padB = 32;
 
-  // Build comparison points for the naive single-pool x*y=k model (capped visually at 25% so routed curve stays clear)
   const poolPoints = sorted
     .map((p) => {
       const est = topPoolReserveUsd && topPoolReserveUsd > 0 ? poolOnlyEstimate(p.sizeUsd, topPoolReserveUsd) : null;
@@ -74,9 +92,12 @@ export function ExitCurveChart({
     })
     .filter((p): p is { sizeUsd: number; impactPct: number } => p != null);
 
+  // Anchor Y-axis primarily to the real Jupiter routed curve so it occupies 55%-80% of canvas height
+  // (never squashed flat by extreme x*y=k blowup); clip & explicitly label overflow on the x*y=k line.
   const maxRouted = Math.max(...sorted.map((p) => Math.max(0, p.executionShortfallPct)), 2);
-  const maxPoolCapped = poolPoints.length > 0 ? Math.min(25, Math.max(...poolPoints.map((p) => p.impactPct))) : 0;
-  const yMax = Math.max(5, Math.ceil(Math.max(maxRouted * 1.2, maxPoolCapped * 1.05)));
+  const yMax = Math.max(6, Math.min(24, Math.ceil(maxRouted * 1.65)));
+  const poolOverflowMax = poolPoints.length > 0 ? Math.max(...poolPoints.map((p) => p.impactPct)) : 0;
+  const poolClipped = poolOverflowMax > yMax;
 
   const xPos = (usd: number) => padL + logScale(usd, minSize, maxSize) * (W - padL - padR);
   const yPos = (pct: number) => {
@@ -89,14 +110,18 @@ export function ExitCurveChart({
     .join(" ");
   const routedArea = `${routedPath} L${xPos(sorted[sorted.length - 1].sizeUsd).toFixed(1)},${(H - padB).toFixed(1)} L${xPos(sorted[0].sizeUsd).toFixed(1)},${(H - padB).toFixed(1)} Z`;
 
-  const poolPath =
+  // Only plot unclipped portion of poolPoints up to yMax cleanly via SVG clipPath (never flattens artificially!)
+  const poolRawPath =
     poolPoints.length >= 2
       ? poolPoints
-          .map((p, i) => `${i === 0 ? "M" : "L"}${xPos(p.sizeUsd).toFixed(1)},${yPos(p.impactPct).toFixed(1)}`)
+          .map((p, i) => {
+            const rawY = padT + (1 - p.impactPct / yMax) * (H - padT - padB);
+            return `${i === 0 ? "M" : "L"}${xPos(p.sizeUsd).toFixed(1)},${rawY.toFixed(1)}`;
+          })
           .join(" ")
       : null;
 
-  const thresholds = (yMax > 14 ? [5, 10, 15, 20] : yMax > 8 ? [2, 5, 10] : [1, 2, 5]).filter((t) => t <= yMax);
+  const thresholds = (yMax >= 16 ? [5, 10, 15, 20] : yMax >= 9 ? [2, 5, 10] : [1, 2, 5]).filter((t) => t <= yMax);
   const tickSizes = [250, 1000, 5000, 25000, 100000, 200000].filter((s) => s >= minSize && s <= maxSize);
 
   const sliderX = xPos(sliderUsd);
@@ -105,54 +130,53 @@ export function ExitCurveChart({
   const hovered = hoveredIdx != null ? sorted[hoveredIdx] : null;
 
   return (
-    <div className="mt-5 rounded-xl border border-slate-700/80 bg-slate-950/60 p-4">
+    <div className="mt-4 rounded-xl border border-slate-700/80 bg-slate-950/60 p-4">
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
         <div>
           <p className="text-xs font-bold uppercase tracking-wide text-emerald-300">
             Interactive exit liquidity curve — Jupiter routed reality vs. top-pool x·y=k illusion
           </p>
           <p className="text-[11px] text-slate-400">
-            Plotted from {sorted.length} live Jupiter v2 probe quotes ({fmtUsd(minSize, 0)} → {fmtUsd(maxSize, 0)}, log USD axis). Hover nodes or drag the stress slider below.
+            {sorted.length} live Jupiter v2 probes ({fmtUsd(minSize, 0)} → {fmtUsd(maxSize, 0)}, log USD axis). Hover nodes or drag slider.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
           <span className="inline-flex items-center gap-1.5">
             <span className="inline-block h-2 w-4 rounded-sm bg-emerald-400" /> Routed Jupiter v2 (live)
           </span>
-          {poolPath && (
+          {poolRawPath && (
             <span className="inline-flex items-center gap-1.5 text-slate-400">
               <span className="inline-block h-0.5 w-4 border-t-2 border-dashed border-rose-400/80" /> Top-pool x·y=k model
+              {poolClipped && <span className="text-rose-300">(exceeds {yMax}% axis → up to {fmtPct(poolOverflowMax, 1)})</span>}
             </span>
           )}
         </div>
       </div>
 
       <div className="relative overflow-x-auto">
-        <svg viewBox={`0 0 ${W} ${H}`} className="w-full min-w-[540px]" role="img" aria-label={`Exit liquidity curve for ${symbol}`}>
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full min-w-[520px]" role="img" aria-label={`Exit liquidity curve for ${symbol}`}>
           <defs>
             <linearGradient id="exitCurveFill" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0%" stopColor="#10b981" stopOpacity="0.28" />
               <stop offset="100%" stopColor="#10b981" stopOpacity="0.02" />
             </linearGradient>
+            <clipPath id="exitPlotClip">
+              <rect x={padL} y={padT} width={W - padL - padR} height={H - padT - padB} />
+            </clipPath>
           </defs>
 
-          {/* Horizontal threshold guides */}
           {thresholds.map((t) => {
             const yy = yPos(t);
             return (
               <g key={t}>
                 <line x1={padL} y1={yy} x2={W - padR} y2={yy} stroke="#334155" strokeDasharray="3 4" strokeWidth="1" />
-                <text x={padL - 8} y={yy + 3.5} fill="#94a3b8" fontSize="10" textAnchor="end">
-                  {t}%
-                </text>
+                <text x={padL - 8} y={yy + 3.5} fill="#94a3b8" fontSize="10" textAnchor="end">{t}%</text>
               </g>
             );
           })}
-          {/* Baseline 0% */}
           <line x1={padL} y1={H - padB} x2={W - padR} y2={H - padB} stroke="#475569" strokeWidth="1" />
           <text x={padL - 8} y={H - padB + 3.5} fill="#94a3b8" fontSize="10" textAnchor="end">0%</text>
 
-          {/* X-axis log ticks */}
           {tickSizes.map((s) => {
             const xx = xPos(s);
             return (
@@ -165,16 +189,13 @@ export function ExitCurveChart({
             );
           })}
 
-          {/* Single-pool x*y=k dashed illusion curve */}
-          {poolPath && (
-            <path d={poolPath} fill="none" stroke="#fb7185" strokeWidth="1.75" strokeDasharray="5 4" opacity="0.8" />
+          {poolRawPath && (
+            <path d={poolRawPath} clipPath="url(#exitPlotClip)" fill="none" stroke="#fb7185" strokeWidth="1.75" strokeDasharray="5 4" opacity="0.82" />
           )}
 
-          {/* Live routed Jupiter area + curve */}
           <path d={routedArea} fill="url(#exitCurveFill)" />
           <path d={routedPath} fill="none" stroke="#34d399" strokeWidth="2.5" strokeLinejoin="round" />
 
-          {/* Interactive slider crosshair */}
           {sliderY != null && (
             <g>
               <line x1={sliderX} y1={padT} x2={sliderX} y2={H - padB} stroke="#38bdf8" strokeDasharray="2 3" strokeWidth="1.2" />
@@ -182,7 +203,6 @@ export function ExitCurveChart({
             </g>
           )}
 
-          {/* Live probe dots */}
           {sorted.map((p, idx) => {
             const cx = xPos(p.sizeUsd);
             const cy = yPos(p.executionShortfallPct);
@@ -207,7 +227,7 @@ export function ExitCurveChart({
         </svg>
       </div>
 
-      {/* Hover readout or active slider stress readout */}
+      {/* Stress slider + inline live quote result */}
       <div className="mt-3 rounded-lg border border-slate-800 bg-slate-900/80 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <label className="font-semibold text-slate-200" htmlFor="exit-stress-slider">
@@ -218,9 +238,7 @@ export function ExitCurveChart({
               Live probe {fmtUsd(hovered.sizeUsd, 0)} → {hovered.executionShortfallPct > 0 ? "+" : ""}{fmtPct(hovered.executionShortfallPct)} shortfall
             </span>
           ) : (
-            <span className="text-[11px] text-slate-400">
-              Interpolated preview between live probes (not a fresh quote)
-            </span>
+            <span className="text-[11px] text-slate-400">Interpolated preview between live probes (click Quote live for exact order)</span>
           )}
         </div>
         <input
@@ -249,14 +267,43 @@ export function ExitCurveChart({
               </>
             )}
           </div>
-          <button
-            type="button"
-            className="btn !px-3 !py-1.5 text-xs font-bold text-sky-200 hover:border-sky-400"
-            onClick={() => onQuoteSize(sliderUsd)}
-          >
-            Quote {fmtUsd(sliderUsd, 0)} live →
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {onCustomSizeChange && (
+              <div className="flex items-center gap-1.5">
+                <label htmlFor="exact-usd-input" className="text-[11px] text-slate-400">Exact USD:</label>
+                <input
+                  id="exact-usd-input"
+                  className="input !min-h-9 !w-28 !px-2.5 !py-1 text-xs tabular-nums"
+                  type="number"
+                  min={10}
+                  max={1000000}
+                  value={customSize ?? ""}
+                  onChange={(e) => onCustomSizeChange(e.target.value)}
+                  placeholder="25000"
+                  aria-label="Custom USD size"
+                />
+              </div>
+            )}
+            <button
+              type="button"
+              className="btn !min-h-9 !px-3 !py-1 text-xs font-bold text-sky-200 hover:border-sky-400"
+              onClick={() => onQuoteSize(sliderUsd)}
+            >
+              Quote {fmtUsd(sliderUsd, 0)} live →
+            </button>
+          </div>
         </div>
+
+        {/* Inline live quote output directly beneath slider */}
+        {customLoading && <p className="mt-2 border-t border-slate-800 pt-2 text-xs text-sky-300">Quoting exact size live via Jupiter v2…</p>}
+        {customError && !customLoading && <p className="mt-2 border-t border-slate-800 pt-2 text-xs text-red-300">Live quote failed: {customError}</p>}
+        {customRow && !customLoading && (
+          <p className="mt-2 border-t border-slate-800 pt-2 text-xs text-slate-200 tabular-nums">
+            <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 font-bold text-emerald-300">LIVE QUOTE</span>
+            Selling <b>{fmtUsd(customRow.sizeUsd, 0)}</b> of ${symbol} → receive <b className="text-emerald-300">{fmtUsd(customRow.outUsd)}</b>{" "}
+            ({customRow.executionShortfallPct > 0 ? "+" : ""}{fmtPct(customRow.executionShortfallPct)} {shortfallLabel(customRow.executionShortfallPct)}, fee {customRow.feeBps} bps info, router {customRow.router ?? "—"}, eff. {fmtPrice(customRow.effectivePriceUsd)}).
+          </p>
+        )}
       </div>
     </div>
   );

@@ -233,3 +233,35 @@ test("wallet error classifier distinguishes 429, timeout, 5xx, 4xx and no-route"
   assert.equal(classifyWalletError(Object.assign(new Error("No route found"), { status: 404 })).kind, "no-route");
   assert.equal(classifyWalletError(Object.assign(new Error("bad request"), { status: 400 })).kind, "invalid-request");
 });
+
+test("wallet holdings are sorted with quoted & USDC rows before unpriced spam/dust", async () => {
+  const dustMint = "dust-unpriced-mint";
+  const quotedMint = "quoted-real-mint";
+  const d = deps({
+    accounts: [
+      account(dustMint, 999_000_000n, 6),
+      account(USDC_MINT, 50_000_000n, 6),
+      account(quotedMint, 1_000_000_000_000n, 9),
+    ],
+    tokens: [
+      { mint: quotedMint, symbol: "REAL", name: "Real Token", decimals: 9, priceUsd: 2 },
+    ],
+    quote: (_mint, amount) => ({
+      outUsd: 1980,
+      router: "metis",
+      feeBps: 10,
+      inAmountAtomic: String(amount),
+      outAmountAtomic: "1980000000",
+      priceImpactPct: 0,
+      platformFeeBps: 10,
+      feeMint: USDC_MINT,
+      outAmountField: "outAmount",
+      transaction: null,
+      slippageBps: 50,
+    }),
+  });
+  const w = await analyzeWallet(ADDRESS, d);
+  assert.equal(w.holdings[0].mint, quotedMint, "quoted holding must appear first");
+  assert.equal(w.holdings[1].mint, USDC_MINT, "nominal USDC must appear ahead of unpriced spam");
+  assert.equal(w.holdings[2].mint, dustMint, "unpriced dust must be pushed to the bottom");
+});

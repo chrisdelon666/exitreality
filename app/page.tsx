@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { KNOWN_TOKENS, DEFAULT_MINT, isValidMint, isValidSolanaAddress } from "@/lib/tokens";
+import { KNOWN_TOKENS, SOLANA_RWA_TOKENS, DEFAULT_MINT, isValidMint, isValidSolanaAddress } from "@/lib/tokens";
 import {
   fmtUsd,
   fmtPct,
@@ -57,6 +57,15 @@ interface AnalyzePayload {
   };
   fragility?: PoolFragilitySummary;
   regime?: MarketRegimeSummary;
+  authorities?: {
+    program: string | null;
+    mintAuthority: string | null;
+    freezeAuthority: string | null;
+    mintAuthorityRevoked: boolean;
+    freezeAuthorityRevoked: boolean;
+    hasTransferFeeExtension?: boolean;
+    hasPermanentDelegateExtension?: boolean;
+  } | null;
   holdersAvailable: boolean;
   source: string; fetchedAt: string;
 }
@@ -78,6 +87,7 @@ interface LadderEntry {
 interface ExitPayload {
   mint: string; symbol: string; priceUsd: number; decimals: number;
   rows: ExitRow[];
+  unquotableSizes?: { sizeUsd: number; reason: string }[];
   ladder: LadderEntry[];
   probes: { sizeUsd: number; executionShortfallPct: number }[];
   maxTestedUsd: number;
@@ -149,7 +159,8 @@ function dataAgeSeconds(iso: string | null): number {
 function poolAgeDays(createdAt: string | null): string {
   if (!createdAt) return "—";
   const d = Math.floor((Date.now() - new Date(createdAt).getTime()) / 86400000);
-  return d < 1 ? "<1 day" : `${d} days`;
+  if (d < 1) return "<1 day";
+  return d === 1 ? "1 day" : `${d} days`;
 }
 /** Shortfall display: positive = cost, negative = price improvement. */
 function fmtShortfall(p: number): string {
@@ -161,14 +172,6 @@ function shortfallClass(p: number | null | undefined): string {
     case "cost": return "text-amber-300";
     case "improvement": return "text-emerald-300";
     default: return "text-slate-300";
-  }
-}
-function shortfallBarClass(p: number | null | undefined): string {
-  switch (shortfallTone(p)) {
-    case "severe": return "bg-red-500";
-    case "cost": return "bg-amber-400";
-    case "improvement": return "bg-emerald-500";
-    default: return "bg-slate-500";
   }
 }
 function ladderKindLabel(l: LadderEntry): string {
@@ -202,9 +205,12 @@ export default function Dashboard() {
   const [analyze, setAnalyze] = useState<AnalyzePayload | null>(null);
   const [exit, setExit] = useState<ExitPayload | null>(null);
   const [loading, setLoading] = useState(true);
+  const [exitLoading, setExitLoading] = useState(true);
+  const [exitError, setExitError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   const [cacheHit, setCacheHit] = useState(false);
+  const [presetTab, setPresetTab] = useState<"core" | "rwa" | "trending">("core");
   const [customSize, setCustomSize] = useState("25000");
   const [customRow, setCustomRow] = useState<ExitRow | null>(null);
   const [customLoading, setCustomLoading] = useState(false);
@@ -222,6 +228,7 @@ export default function Dashboard() {
   const [wallet, setWallet] = useState<WalletPayload | null>(null);
   const [walletLoading, setWalletLoading] = useState(false);
   const [walletError, setWalletError] = useState<string | null>(null);
+  const [showAllWalletHoldings, setShowAllWalletHoldings] = useState(false);
   const [concentration, setConcentration] = useState<ConcentrationPayload | null>(null);
   const [concLoading, setConcLoading] = useState(false);
   const [briefBusy, setBriefBusy] = useState(false);
@@ -240,42 +247,79 @@ export default function Dashboard() {
   const walletGen = useRef(0);
   const walletAbort = useRef<AbortController | null>(null);
 
+  const loadExitOnly = useCallback(async (m: string, signal?: AbortSignal, gen?: number) => {
+    const myGen = gen ?? loadGen.current;
+    setExitLoading(true);
+    setExitError(null);
+    try {
+      const qs = new URLSearchParams({ mint: m });
+      const eRes = await fetch(`/api/exit?${qs.toString()}&sizes=1000,10000,50000`, { signal });
+      const e = await eRes.json();
+      if (myGen !== loadGen.current) return;
+      if (!eRes.ok) throw new Error(e.error || "Jupiter quote request failed");
+      if (e.data?.mint && e.data.mint !== m) return;
+      setExit(e.data);
+      if (e.cacheHit) setCacheHit(true);
+    } catch (err) {
+      if (myGen !== loadGen.current || (err instanceof DOMException && err.name === "AbortError")) return;
+      setExitError(err instanceof Error ? err.message : "Jupiter quote unavailable for this token");
+    } finally {
+      if (myGen === loadGen.current) setExitLoading(false);
+    }
+  }, []);
+
   const load = useCallback(async (m: string) => {
     const gen = ++loadGen.current;
     loadAbort.current?.abort();
     const ctrl = new AbortController();
     loadAbort.current = ctrl;
     setLoading(true);
+    setExitLoading(true);
+    setConcLoading(true);
     setError(null);
+    setExitError(null);
     setStale(false);
-    try {
-      const qs = new URLSearchParams({ mint: m });
-      const [aRes, eRes, cRes] = await Promise.all([
-        fetch(`/api/analyze?${qs.toString()}`, { signal: ctrl.signal }),
-        fetch(`/api/exit?${qs.toString()}&sizes=1000,10000,50000`, { signal: ctrl.signal }),
-        fetch(`/api/concentration?${qs.toString()}`, { signal: ctrl.signal }),
-      ]);
-      const a = await aRes.json();
-      const e = await eRes.json();
-      const c = await cRes.json();
-      if (gen !== loadGen.current) return;
-      if (!aRes.ok) throw new Error(a.error || "CoinGecko request failed");
-      if (!eRes.ok) throw new Error(e.error || "Jupiter request failed");
-      // Defensive: never let a response for a different mint become visible.
-      if (a.data?.mint && a.data.mint !== m) return;
-      setAnalyze(a.data);
-      setExit(e.data);
-      if (cRes.ok && c.data) setConcentration(c.data);
-      else setConcentration(null);
-      setCacheHit(Boolean(a.cacheHit || e.cacheHit));
-    } catch (err) {
-      if (gen !== loadGen.current || (err instanceof DOMException && err.name === "AbortError")) return;
-      setError(err instanceof Error ? err.message : "Failed to load live data");
-      setStale(true);
-    } finally {
-      if (gen === loadGen.current) setLoading(false);
-    }
-  }, []);
+    const qs = new URLSearchParams({ mint: m });
+
+    // Progressive decoupled loading: CoinGecko + Solana RPC analysis renders in ~1.5s
+    // without blocking on Jupiter ladder quotes or RPC largest-account scans.
+    const analyzeTask = (async () => {
+      try {
+        const aRes = await fetch(`/api/analyze?${qs.toString()}`, { signal: ctrl.signal });
+        const a = await aRes.json();
+        if (gen !== loadGen.current) return;
+        if (!aRes.ok) throw new Error(a.error || "CoinGecko request failed");
+        if (a.data?.mint && a.data.mint !== m) return;
+        setAnalyze(a.data);
+        if (a.cacheHit) setCacheHit(true);
+      } catch (err) {
+        if (gen !== loadGen.current || (err instanceof DOMException && err.name === "AbortError")) return;
+        setError(err instanceof Error ? err.message : "Failed to load live data");
+        setStale(true);
+      } finally {
+        if (gen === loadGen.current) setLoading(false);
+      }
+    })();
+
+    const exitTask = loadExitOnly(m, ctrl.signal, gen);
+
+    const concTask = (async () => {
+      try {
+        const cRes = await fetch(`/api/concentration?${qs.toString()}`, { signal: ctrl.signal });
+        const c = await cRes.json();
+        if (gen !== loadGen.current) return;
+        if (cRes.ok && c.data) setConcentration(c.data);
+        else setConcentration(null);
+      } catch (err) {
+        if (gen !== loadGen.current || (err instanceof DOMException && err.name === "AbortError")) return;
+        setConcentration(null);
+      } finally {
+        if (gen === loadGen.current) setConcLoading(false);
+      }
+    })();
+
+    await Promise.allSettled([analyzeTask, exitTask, concTask]);
+  }, [loadExitOnly]);
 
   useEffect(() => {
     // Deep links: /?mint=<mint> is used by the report and embed pages. On the
@@ -290,6 +334,7 @@ export default function Dashboard() {
         setExit(null);
         setConcentration(null);
         setLoading(false);
+        setExitLoading(false);
         setError("Invalid mint in the URL (need a base58 Solana address decoding to 32 bytes). No request was sent.");
         return;
       }
@@ -303,6 +348,7 @@ export default function Dashboard() {
     setConcentration(null);
     setCacheHit(false);
     setError(null);
+    setExitError(null);
     load(mint);
     setCustomRow(null);
     setCustomError(null);
@@ -315,6 +361,8 @@ export default function Dashboard() {
   const chooseMint = useCallback((m: string) => {
     setMint(m);
     setSearchResults([]);
+    if (SOLANA_RWA_TOKENS.some((t) => t.mint === m)) setPresetTab("rwa");
+    else if (KNOWN_TOKENS.some((t) => t.mint === m)) setPresetTab("core");
     const url = new URL(window.location.href);
     url.searchParams.set("mint", m);
     window.history.replaceState({}, "", url);
@@ -410,8 +458,8 @@ export default function Dashboard() {
     };
   }, [customSize, mint]);
 
-  const loadCompare = useCallback(async () => {
-    const mints = compareMints.split(",").map((s) => s.trim()).filter(Boolean);
+  const loadCompareMints = useCallback(async (rawInput: string) => {
+    const mints = rawInput.split(",").map((s) => s.trim()).filter(Boolean);
     if (mints.length < 2 || mints.length > 5) {
       setCompareError("Compare 2–5 mint addresses, comma-separated.");
       return;
@@ -440,7 +488,9 @@ export default function Dashboard() {
     } finally {
       if (gen === compareGen.current) setCompareLoading(false);
     }
-  }, [compareMints]);
+  }, []);
+
+  const loadCompare = useCallback(() => loadCompareMints(compareMints), [loadCompareMints, compareMints]);
 
   const loadWalletAddress = useCallback(async (rawAddr: string) => {
     const addr = rawAddr.trim();
@@ -455,6 +505,7 @@ export default function Dashboard() {
     setWalletLoading(true);
     setWalletError(null);
     setWallet(null);
+    setShowAllWalletHoldings(false);
     try {
       const qs = new URLSearchParams({ address: addr });
       const r = await fetch(`/api/wallet?${qs.toString()}`, { signal: ctrl.signal });
@@ -500,15 +551,6 @@ export default function Dashboard() {
   const fetchedAt = analyze?.fetchedAt ?? exit?.fetchedAt ?? null;
   const isStaleData = fetchedAt ? dataAgeSeconds(fetchedAt) > 120 : false;
 
-  const shortfallChart = useMemo(() => {
-    if (!exit) return null;
-    const max = Math.max(...exit.rows.map((r) => Math.max(r.executionShortfallPct, 0)), 0.1);
-    return exit.rows.map((r) => ({
-      ...r,
-      barW: (Math.max(r.executionShortfallPct, 0) / max) * 100,
-    }));
-  }, [exit]);
-
   const compareChart = useMemo(() => {
     if (!compare || compare.tokens.length === 0) return null;
     const sizes = compare.sizes;
@@ -550,12 +592,12 @@ export default function Dashboard() {
     : `/embed?${new URLSearchParams({ mint }).toString()}`;
   const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="420" frameborder="0" loading="lazy" title="ExitReality — ${symbol} exit liquidity"></iframe>`;
   const xSummary = useMemo(() => {
-    if (!analyze || !exit) return "";
-    const r = (usd: number) => exit.rows.find((x) => x.sizeUsd === usd);
-    const a = r(1000), b = r(10000), c = r(50000);
-    if (!a || !b || !c) return "";
+    if (!analyze) return "";
+    const parts = (exit?.rows ?? []).map(
+      (r) => `${fmtUsd(r.sizeUsd, 0)} → ${fmtUsd(r.outUsd)} (${fmtShortfall(r.executionShortfallPct)} shortfall)`
+    );
     return `ExitReality — $${symbol}: price ${fmtPrice(analyze.token.priceUsd)} · FDV ${fmtUsdFull(analyze.token.fdvUsd)} · Top pool reserve ${fmtUsdFull(topPool?.reserveUsd ?? null)}\n` +
-      `Selling $${symbol} → USDC (Jupiter v2, quote-only): $1k → ${fmtUsd(a.outUsd)} (${fmtShortfall(a.executionShortfallPct)} shortfall), $10k → ${fmtUsd(b.outUsd)} (${fmtShortfall(b.executionShortfallPct)}), $50k → ${fmtUsd(c.outUsd)} (${fmtShortfall(c.executionShortfallPct)})\n` +
+      (parts.length > 0 ? `Selling $${symbol} → USDC (Jupiter v2, quote-only): ${parts.join(", ")}\n` : "") +
       `Live data: CoinGecko + Jupiter. ${reportUrl}`;
   }, [analyze, exit, symbol, topPool, reportUrl]);
 
@@ -573,22 +615,25 @@ export default function Dashboard() {
     [analyze, exit, topPool]
   );
 
+  const isToken2022 = analyze?.authorities?.program === "spl-token-2022";
+  const isRegulatedRwa = isToken2022 && SOLANA_RWA_TOKENS.some((t) => t.mint === mint);
+
   return (
-    <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
-      {/* Header */}
-      <header className="mb-6 flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500 text-xl font-black text-emerald-950">⇄</div>
-            <div>
-              <h1 className="text-2xl font-black tracking-tight sm:text-3xl">ExitReality</h1>
-              <p className="text-sm text-slate-400">What can you actually exit for? — Solana exit-liquidity forensics</p>
-            </div>
+    <main className="mx-auto max-w-6xl px-4 py-4 sm:px-6 sm:py-5">
+      {/* Header — compact single-row on desktop */}
+      <header className="mb-3.5 flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex items-center gap-3">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500 text-lg font-black text-emerald-950">⇄</div>
+          <div>
+            <h1 className="text-xl font-black tracking-tight sm:text-2xl">ExitReality</h1>
+            <p className="text-xs text-slate-400">What can you actually exit for? — Solana exit-liquidity forensics</p>
           </div>
         </div>
-        <div className="flex flex-col items-end gap-2">
-          <div className="flex flex-wrap justify-end gap-2">
-            <button className="btn" onClick={() => load(mint)} disabled={loading}>{loading ? "Refreshing…" : "↻ Refresh live"}</button>
+        <div className="flex flex-col gap-1.5 lg:items-end">
+          <div className="flex flex-wrap items-center gap-1.5 lg:flex-nowrap">
+            <button className="btn !min-h-9 !px-3 !py-1.5 text-xs whitespace-nowrap" onClick={() => load(mint)} disabled={loading}>
+              {loading ? "Refreshing…" : "↻ Refresh"}
+            </button>
             {analyze && exit && (
               <ShareCardButton
                 symbol={symbol}
@@ -600,29 +645,33 @@ export default function Dashboard() {
                 probes={exit.probes}
                 fragility={fragility}
                 intel={exitIntel}
+                compact
               />
             )}
             {analyze ? (
-              <a className="btn" href={reportUrl}>Shareable report →</a>
+              <a className="btn !min-h-9 !px-3 !py-1.5 text-xs whitespace-nowrap" href={reportUrl}>Report →</a>
             ) : (
-              <span className="btn cursor-not-allowed opacity-40" aria-disabled="true">Shareable report →</span>
+              <span className="btn !min-h-9 !px-3 !py-1.5 text-xs whitespace-nowrap cursor-not-allowed opacity-40" aria-disabled="true">Report →</span>
             )}
-            <button className="btn" onClick={downloadBrief} disabled={briefBusy || !analyze}>{briefBusy ? "Building brief…" : "⬇ Research brief (.md)"}</button>
+            <button className="btn !min-h-9 !px-3 !py-1.5 text-xs whitespace-nowrap" onClick={downloadBrief} disabled={briefBusy || !analyze}>
+              {briefBusy ? "Building…" : "⬇ Brief (.md)"}
+            </button>
           </div>
-          <p className="text-xs text-slate-400">
-            {fetchedAt ? <>{`Data as of ${fmtDateTime(fetchedAt)} (${timeAgo(fetchedAt)})`}</> : error ? "Last attempt failed." : "Fetching live data…"}
-            {cacheHit && <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">cached 60s</span>}
-            {(stale || isStaleData) && <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">stale data — refresh for a fresh quote</span>}
-          </p>
-          <p className="text-xs font-semibold text-slate-300">
-            Data by <a className="underline" href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API</a>
-            <span className="font-normal text-slate-500"> · Jupiter Swap API v2 (quote-only) · Solana RPC</span>
+          <p className="text-[11px] text-slate-400">
+            {fetchedAt ? <>{`${fmtDateTime(fetchedAt)} (${timeAgo(fetchedAt)})`}</> : error ? "Last attempt failed." : "Fetching live data…"}
+            {cacheHit && <span className="ml-1.5 inline-block whitespace-nowrap rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">cached 60s</span>}
+            {(stale || isStaleData) && <span className="ml-1.5 inline-block whitespace-nowrap rounded bg-amber-500/20 px-1.5 py-0.5 text-amber-300">stale — refresh</span>}
+            <span className="mx-1.5 text-slate-600">·</span>
+            <span className="font-semibold text-slate-300">
+              Data by <a className="underline" href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API</a>
+            </span>
+            <span className="text-slate-500"> · Jupiter v2 (quote-only) · Solana RPC</span>
           </p>
         </div>
       </header>
 
       {error && (
-        <div className="card mb-6 border-red-500/50 p-4">
+        <div className="card mb-4 border-red-500/50 p-4">
           <p className="font-semibold text-red-300">Live data unavailable</p>
           <p className="mt-1 text-sm text-slate-300">{error}</p>
           <p className="mt-1 text-xs text-slate-400">No numbers were fabricated. Retry when the upstream recovers.</p>
@@ -630,8 +679,8 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Section quick-jump nav */}
-      <nav aria-label="Dashboard sections" className="mb-4 flex flex-wrap gap-1.5 text-xs">
+      {/* Section quick-jump nav (matches exact DOM section order) */}
+      <nav aria-label="Dashboard sections" className="mb-3 flex flex-wrap gap-1.5 text-xs">
         {[
           ["#overview", "Exit Reality"],
           ["#exit-sim", "Exit Curve & Ladder"],
@@ -641,49 +690,116 @@ export default function Dashboard() {
           ["#concentration", "Concentration"],
           ["#share", "Share & Embed"],
         ].map(([href, label]) => (
-          <a key={href} href={href} className="rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 font-semibold text-slate-300 transition hover:border-emerald-500/60 hover:text-emerald-300">
+          <a key={href} href={href} className="rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1 font-semibold text-slate-300 transition hover:border-emerald-500/60 hover:text-emerald-300">
             {label}
           </a>
         ))}
       </nav>
 
-      {/* Token selector + CoinGecko live search & trending long-tail discovery */}
-      <section className="card mb-6 p-4">
+      {/* Compact single-strip token selector + tabbed RWA/Trending + CoinGecko live search */}
+      <section className="card mb-4 p-3.5">
         <div className="flex flex-wrap items-center gap-2">
-          {KNOWN_TOKENS.map((t) => (
+          <div className="inline-flex rounded-lg border border-slate-700/80 bg-slate-950/70 p-0.5 text-xs font-semibold" role="tablist" aria-label="Token discovery categories">
             <button
-              key={t.mint}
-              onClick={() => chooseMint(t.mint)}
-              className={`min-h-11 rounded-lg px-4 py-2 text-sm font-bold ${mint === t.mint ? "bg-emerald-500 text-emerald-950" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}
+              type="button"
+              role="tab"
+              aria-selected={presetTab === "core"}
+              onClick={() => setPresetTab("core")}
+              className={`rounded-md px-2.5 py-1 transition ${presetTab === "core" ? "bg-emerald-500 text-emerald-950 font-bold" : "text-slate-300 hover:text-white"}`}
             >
-              {t.symbol}
+              Core
             </button>
-          ))}
-          <span className="mono ml-2 truncate text-xs text-slate-400" title={mint}>{truncMint(mint)}</span>
-          <button className="btn !px-2 !py-1 text-xs" onClick={() => copy("mint", mint)}>{copied === "mint" ? "Copied ✓" : "Copy mint"}</button>
-          {analyze && (
-            <span className="ml-auto text-xs text-slate-400">
-              Decimals: <b className="text-slate-200">{analyze.decimals ?? "—"}</b>
-              {analyze.decimalsMatch === true && <span className="ml-1 text-emerald-400">✓ CoinGecko = Solana RPC</span>}
-              {analyze.decimalsMatch === false && <span className="ml-1 text-red-400">⚠ CG ≠ RPC — decimals conflict, exit sizing refused</span>}
-              <span className="ml-2 text-slate-500">(CG {analyze.decimalsSources.coingecko ?? "—"} · RPC {analyze.decimalsSources.solanaRpc ?? "—"})</span>
-            </span>
-          )}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={presetTab === "rwa"}
+              onClick={() => setPresetTab("rwa")}
+              className={`rounded-md px-2.5 py-1 transition ${presetTab === "rwa" ? "bg-sky-400 text-slate-950 font-bold" : "text-slate-300 hover:text-white"}`}
+            >
+              xStocks RWAs
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={presetTab === "trending"}
+              onClick={() => setPresetTab("trending")}
+              className={`rounded-md px-2.5 py-1 transition ${presetTab === "trending" ? "bg-emerald-400 text-slate-950 font-bold" : "text-slate-300 hover:text-white"}`}
+            >
+              Trending {trending.length > 0 ? `(${trending.length})` : ""}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {presetTab === "core" && KNOWN_TOKENS.map((t) => (
+              <button
+                key={t.mint}
+                type="button"
+                onClick={() => chooseMint(t.mint)}
+                className={`min-h-9 rounded-lg px-3 py-1.5 text-xs font-bold transition ${mint === t.mint ? "bg-emerald-500 text-emerald-950" : "bg-slate-800 text-slate-200 hover:bg-slate-700"}`}
+              >
+                {t.symbol}
+              </button>
+            ))}
+            {presetTab === "rwa" && SOLANA_RWA_TOKENS.map((t) => (
+              <button
+                key={t.mint}
+                type="button"
+                onClick={() => chooseMint(t.mint)}
+                title={t.name}
+                className={`min-h-9 rounded-lg border px-3 py-1.5 text-xs font-bold transition ${
+                  mint === t.mint
+                    ? "border-sky-400 bg-sky-500/20 text-sky-200"
+                    : "border-slate-700/80 bg-slate-900/70 text-slate-200 hover:border-sky-500/50 hover:bg-slate-800"
+                }`}
+              >
+                ${t.symbol}
+              </button>
+            ))}
+            {presetTab === "trending" && (trending.length > 0 ? trending.map((t) => (
+              <button
+                key={t.mint}
+                type="button"
+                onClick={() => chooseMint(t.mint)}
+                className={`inline-flex min-h-9 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                  mint === t.mint
+                    ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
+                    : "border-slate-700/80 bg-slate-900/70 text-slate-200 hover:border-emerald-500/50 hover:bg-slate-800"
+                }`}
+              >
+                <span className="font-bold">${t.symbol}</span>
+                {t.reserveUsd != null && <span className="text-[10px] tabular-nums text-slate-400">LP {fmtUsdFull(t.reserveUsd)}</span>}
+              </button>
+            )) : (
+              <span className="text-xs text-slate-400">Loading live CoinGecko trending Solana pools…</span>
+            ))}
+          </div>
+
+          <div className="ml-auto flex flex-wrap items-center gap-2 text-xs text-slate-400">
+            <span className="mono text-[11px]" title={mint}>{truncMint(mint)}</span>
+            <button className="btn !min-h-8 !px-2 !py-0.5 text-[11px]" onClick={() => copy("mint", mint)}>{copied === "mint" ? "Copied ✓" : "Copy"}</button>
+            {analyze && (
+              <span className="hidden sm:inline">
+                Decimals <b className="text-slate-200">{analyze.decimals ?? "—"}</b>
+                {analyze.decimalsMatch === true && <span className="ml-1 text-emerald-400">✓ CG=RPC</span>}
+                {analyze.decimalsMatch === false && <span className="ml-1 text-red-400">⚠ CG≠RPC</span>}
+              </span>
+            )}
+          </div>
         </div>
-        <p className="mono mt-2 break-all text-[11px] leading-snug text-slate-500">Mint: {mint}</p>
-        <div className="relative mt-3 flex flex-wrap gap-2">
+
+        <div className="relative mt-2.5 flex flex-wrap gap-2">
           <input
-            className="input min-w-0 flex-1"
+            className="input !min-h-10 min-w-0 flex-1 !py-1.5 text-sm"
             value={mintInput}
             onChange={(e) => { setMintInput(e.target.value); setMintInputError(null); }}
-            placeholder="Search Solana token by ticker/name (e.g. WIF, POPCAT, BONK) or paste mint address…"
+            placeholder="Search any Solana token by ticker (e.g. WIF, POPCAT, SPYx) or paste 32-byte mint…"
             aria-label="Search Solana token or paste mint address"
             spellCheck={false}
             autoCapitalize="none"
             autoCorrect="off"
           />
           <button
-            className="btn btn-primary"
+            className="btn btn-primary !min-h-10 !px-4 !py-1.5 text-xs"
             onClick={() => {
               const m = mintInput.trim();
               if (isValidMint(m)) {
@@ -701,6 +817,7 @@ export default function Dashboard() {
             Load token →
           </button>
         </div>
+
         {(searchLoading || searchResults.length > 0) && (
           <div className="mt-2 rounded-xl border border-slate-700 bg-slate-950/95 p-2">
             {searchLoading ? (
@@ -730,38 +847,70 @@ export default function Dashboard() {
             )}
           </div>
         )}
-        {mintInputError && <p className="mt-2 text-sm text-red-300">{mintInputError}</p>}
+        {mintInputError && <p className="mt-1.5 text-xs text-red-300">{mintInputError}</p>}
 
-        {/* Live Trending Solana Long-Tail Discovery Bar (CoinGecko /trending_pools) */}
-        {trending.length > 0 && (
-          <div className="mt-3 border-t border-slate-800/80 pt-3">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-[11px] font-bold uppercase tracking-wide text-emerald-300">
-                Live trending Solana long-tail (CoinGecko Onchain)
+        {analyze?.authorities && (
+          <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-slate-800/70 pt-2 text-[11px]">
+            <span className="mono break-all text-slate-500">Mint: {mint}</span>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              {analyze.authorities.program && (
+                <span className="rounded bg-slate-800 px-2 py-0.5 font-semibold text-slate-300">
+                  {isToken2022 ? "Token-2022" : "SPL Token"}
+                </span>
+              )}
+              <span
+                className={`rounded px-2 py-0.5 font-semibold ${
+                  analyze.authorities.mintAuthorityRevoked
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : isRegulatedRwa
+                    ? "bg-sky-500/15 text-sky-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+                title={
+                  analyze.authorities.mintAuthorityRevoked
+                    ? "On-chain mint authority is null (revoked) — supply cannot be inflated."
+                    : `Active mint authority (${analyze.authorities.mintAuthority}). Expected for regulated Token-2022 RWAs; dilution risk on memecoins.`
+                }
+              >
+                {analyze.authorities.mintAuthorityRevoked
+                  ? "✓ Mint Revoked"
+                  : isRegulatedRwa
+                  ? "ℹ Issuer-managed Mint (Token-2022)"
+                  : "⚠ Mint Authority Active"}
               </span>
-              <span className="text-[11px] text-slate-500">Click any token to inspect real exit liquidity</span>
-            </div>
-            <div className="flex flex-wrap gap-1.5">
-              {trending.map((t) => (
-                <button
-                  key={t.mint}
-                  type="button"
-                  onClick={() => chooseMint(t.mint)}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
-                    mint === t.mint
-                      ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
-                      : "border-slate-700/80 bg-slate-900/70 text-slate-200 hover:border-emerald-500/50 hover:bg-slate-800"
-                  }`}
-                >
-                  <span className="font-bold">${t.symbol}</span>
-                  {t.dex && <span className="text-[10px] text-slate-400">{t.dex}</span>}
-                  {t.reserveUsd != null && <span className="text-[10px] tabular-nums text-slate-400">LP {fmtUsdFull(t.reserveUsd)}</span>}
-                </button>
-              ))}
+              <span
+                className={`rounded px-2 py-0.5 font-semibold ${
+                  analyze.authorities.freezeAuthorityRevoked
+                    ? "bg-emerald-500/15 text-emerald-300"
+                    : isRegulatedRwa
+                    ? "bg-sky-500/15 text-sky-300"
+                    : "bg-amber-500/15 text-amber-300"
+                }`}
+                title={
+                  analyze.authorities.freezeAuthorityRevoked
+                    ? "On-chain freeze authority is null (revoked) — token accounts cannot be frozen."
+                    : `Active freeze authority (${analyze.authorities.freezeAuthority}). Standard for regulated RWAs/stablecoins; exit-freeze risk on unverified tokens.`
+                }
+              >
+                {analyze.authorities.freezeAuthorityRevoked
+                  ? "✓ Freeze Revoked"
+                  : isRegulatedRwa
+                  ? "ℹ Issuer-managed Freeze (Token-2022)"
+                  : "⚠ Freeze Authority Active"}
+              </span>
+              {analyze.authorities.hasTransferFeeExtension && (
+                <span className="rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-300" title="Token-2022 transferFeeConfig extension detected on mint account">
+                  Transfer-Fee Ext
+                </span>
+              )}
+              {analyze.authorities.hasPermanentDelegateExtension && (
+                <span className="rounded bg-sky-500/15 px-2 py-0.5 font-semibold text-sky-300" title="Token-2022 permanentDelegate extension detected on mint account (standard on regulated RWAs)">
+                  Permanent-Delegate Ext
+                </span>
+              )}
             </div>
           </div>
         )}
-        <p className="mt-2 text-xs text-slate-500">Search any Solana token by ticker or paste any 32-byte mint. Unknown or untradeable mints fail cleanly — no data is fabricated.</p>
       </section>
 
       {loading && !analyze ? (
@@ -799,11 +948,17 @@ export default function Dashboard() {
                 <p className="mt-1 text-2xl font-black tabular-nums text-emerald-300">
                   {exitIntel?.paperToExitMultiple != null
                     ? `${exitIntel.paperToExitIsUpperBound ? "≤ " : ""}${Math.round(exitIntel.paperToExitMultiple).toLocaleString()}×`
+                    : exitLoading
+                    ? <span className="text-base font-semibold text-slate-400">Quoting…</span>
                     : "—"}
                 </p>
                 <p className="mt-1 text-xs text-slate-400">
                   {exitIntel?.exitCapacity5PctUsd != null && exitIntel.exitableFdvPct5 != null
                     ? `Only ${exitIntel.paperToExitIsUpperBound ? "≥ " : ""}${exitIntel.exitableFdvPct5.toFixed(2)}% of FDV (${exitIntel.paperToExitIsUpperBound ? "≥ " : ""}${fmtUsdFull(exitIntel.exitCapacity5PctUsd)}) exits ≤5%`
+                    : exitLoading
+                    ? "Running live Jupiter v2 probes"
+                    : exitError
+                    ? "Jupiter route unavailable"
                     : "FDV ÷ live ≤5% exit capacity"}
                 </p>
               </div>
@@ -819,23 +974,45 @@ export default function Dashboard() {
                 </p>
               </div>
               <div className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-3.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Routing Advantage ($50K)</p>
-                <p className="mt-1 text-2xl font-black tabular-nums text-slate-100">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                  {exitIntel?.routingAt50k && exitIntel.routingAt50k.depthMultiplier == null
+                    ? `Routed Shortfall (${fmtUsdFull(exitIntel.routingAt50k.sizeUsd).replace(".00", "")})`
+                    : `Routing Advantage (${exitIntel?.routingAt50k ? fmtUsdFull(exitIntel.routingAt50k.sizeUsd).replace(".00", "") : "$50K"})`}
+                </p>
+                <p className={`mt-1 text-2xl font-black tabular-nums ${
+                  exitIntel?.routingAt50k && exitIntel.routingAt50k.depthMultiplier == null
+                    ? shortfallClass(exitIntel.routingAt50k.routedShortfallPct)
+                    : "text-slate-100"
+                }`}>
                   {exitIntel?.routingAt50k?.depthMultiplier != null
                     ? `${exitIntel.routingAt50k.depthMultiplier.toFixed(1)}×`
                     : exitIntel?.routingAt50k != null
                     ? fmtShortfall(exitIntel.routingAt50k.routedShortfallPct)
+                    : exitLoading
+                    ? <span className="text-base font-semibold text-slate-400">Quoting…</span>
+                    : exit?.unquotableSizes?.some((u) => u.sizeUsd === 50000)
+                    ? <span className="text-base font-bold text-amber-300">Exceeds LP</span>
                     : "—"}
                 </p>
                 <p className="mt-1 text-xs text-slate-400">
                   {exitIntel?.routingAt50k?.usdcDeltaVsPoolOnly != null
-                    ? `${exitIntel.routingAt50k.usdcDeltaVsPoolOnly >= 0 ? "+" : ""}${fmtUsd(exitIntel.routingAt50k.usdcDeltaVsPoolOnly, 0)} vs single-pool x·y=k model`
+                    ? `${exitIntel.routingAt50k.usdcDeltaVsPoolOnly >= 0 ? "+" : ""}${fmtUsd(exitIntel.routingAt50k.usdcDeltaVsPoolOnly, 0)} vs single-pool x·y=k${exit?.unquotableSizes?.some((u) => u.sizeUsd === 50000) ? " ($50K unquotable)" : ""}`
+                    : exit?.unquotableSizes?.some((u) => u.sizeUsd === 50000)
+                    ? "$50K sell exceeds pool liquidity (no Jupiter route)"
                     : "Routed Jupiter v2 vs top-pool model"}
                 </p>
               </div>
               <div className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-3.5">
-                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Unlocked Top-Pool Exposure</p>
-                <p className={`mt-1 text-2xl font-black tabular-nums ${fragility?.topPoolPullStress.effectivelyUnlocked ? "text-red-400" : "text-slate-100"}`}>
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                  {fragility?.topPoolPullStress.effectivelyUnlocked ? "Unlocked Top-Pool Exposure" : "Top-Pool Locked Share"}
+                </p>
+                <p className={`mt-1 text-2xl font-black tabular-nums ${
+                  fragility?.topPoolPullStress.effectivelyUnlocked
+                    ? "text-red-400"
+                    : lockedPct != null && lockedPct >= 50
+                    ? "text-emerald-300"
+                    : "text-slate-100"
+                }`}>
                   {fragility?.topPoolPullStress.effectivelyUnlocked && fragility.topPoolPullStress.pctTrackedLiquidityLost != null
                     ? fmtPct(fragility.topPoolPullStress.pctTrackedLiquidityLost, 1)
                     : lockedPct != null
@@ -845,7 +1022,9 @@ export default function Dashboard() {
                 <p className="mt-1 text-xs text-slate-400">
                   {fragility?.topPoolPullStress.effectivelyUnlocked
                     ? `If unlocked top pool pulls, ${fmtUsdFull(fragility.topPoolPullStress.remainingTrackedReserveUsd)} remains across other pools`
-                    : "Top pool locked share (CoinGecko)"}
+                    : lockedPct != null
+                    ? "Raw CoinGecko locked_liquidity_percentage"
+                    : "Not reported by CoinGecko for this pool"}
                 </p>
               </div>
             </div>
@@ -896,14 +1075,14 @@ export default function Dashboard() {
 
           {/* Exit simulation */}
           <section id="exit-sim" className="card mb-6 p-4 sm:p-5">
-            <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
+            <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold">Exit simulation — sell ${symbol} → USDC</h2>
               <span className="text-xs text-slate-400">Jupiter Swap API v2, quote-only (no wallet, no signing, no transaction)</span>
             </div>
             <p className="mb-3 text-xs text-slate-400">
-              These are <b className="text-slate-200">quotes, not executed transactions</b>. Estimated execution shortfall = (USD sold − USDC received) / USD sold, against the CoinGecko spot reference price at fetch time ({exit ? fmtPrice(exit.priceUsd) : "—"}). Positive = cost; negative = the quote beat the spot price (price improvement).
+              These are <b className="text-slate-200">quotes, not executed transactions</b>. Estimated execution shortfall = (USD sold − USDC received) / USD sold, against the CoinGecko spot reference price at fetch time ({exit ? fmtPrice(exit.priceUsd) : fmtPrice(analyze.token.priceUsd)}). Positive = cost; negative = price improvement.
             </p>
-            {exit && shortfallChart ? (
+            {exit ? (
               <>
                 <p className="mb-1 text-[11px] text-slate-500 sm:hidden">Swipe horizontally to see all columns →</p>
                 <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Exit simulation table; scroll horizontally on narrow screens">
@@ -931,60 +1110,42 @@ export default function Dashboard() {
                           <td className="whitespace-nowrap py-2.5 text-slate-400">{r.poolOnly ? `${fmtUsd(r.poolOnly.outUsd)} (${fmtPct(r.poolOnly.impactPct)})` : "n/a"}</td>
                         </tr>
                       ))}
+                      {(exit.unquotableSizes ?? []).map((u) => (
+                        <tr key={`unq-${u.sizeUsd}`} className="border-b border-slate-800/80 text-slate-400">
+                          <td className="whitespace-nowrap py-2.5 pr-2 font-bold text-slate-300">{fmtUsd(u.sizeUsd, 0)}</td>
+                          <td colSpan={7} className="py-2.5 text-left text-xs text-amber-300">
+                            No Jupiter route at {fmtUsd(u.sizeUsd, 0)} — exceeds available exit liquidity ({u.reason})
+                          </td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
                 <p className="mt-2 text-xs text-slate-500">
-                  * The Jupiter fee is already included in the quoted amount received — the fee shown is informational only and is never subtracted again (net proceeds = amount received; source: Jupiter docs, “fee is included in the quote and deducted automatically”).
-                  † Jupiter&apos;s own priceImpactPct is near-zero for these quotes and understates the true cost — estimated execution shortfall is computed from the quote itself and includes fee + routing.
-                  ‡ Pool-only column is a single-pool x·y=k model estimate on the top pool only (impact ≈ 2 × size / reserve), shown for contrast — not a quote.
-                  Router per quote: {exit.rows.map((r) => `${fmtUsd(r.sizeUsd, 0)}: ${r.router ?? "—"}`).join(" · ")}.
+                  * Jupiter fee is already included in the quoted amount received (informational only; net proceeds = USDC received).
+                  † Jupiter&apos;s own priceImpactPct understates true cost; estimated shortfall includes fee + routing.
+                  ‡ Pool-only column is a single-pool x·y=k model estimate, not a quote.
+                  Routers: {exit.rows.map((r) => `${fmtUsd(r.sizeUsd, 0)}: ${r.router ?? "—"}`).join(" · ")}.
                 </p>
 
-                {/* Interactive Exit Liquidity Curve + Position Stress Slider */}
+                {/* Interactive Exit Liquidity Curve + Unified Position Stress Slider & Exact Live Quote */}
                 <ExitCurveChart
                   symbol={symbol}
                   probes={exit.probes}
                   topPoolReserveUsd={exit.topPoolReserveUsd}
+                  customSize={customSize}
+                  onCustomSizeChange={(val) => {
+                    customTouched.current = true;
+                    setCustomSize(val);
+                  }}
                   onQuoteSize={(sz) => {
                     customTouched.current = true;
                     setCustomSize(String(sz));
                   }}
+                  customRow={customRow}
+                  customLoading={customLoading}
+                  customError={customError}
                 />
-
-                {/* Shortfall bars */}
-                <div className="mt-5">
-                  <p className="mb-2 text-xs font-semibold uppercase tracking-wide text-slate-400">Estimated execution shortfall by size (live, + = cost)</p>
-                  {shortfallChart.map((r) => (
-                    <div key={r.sizeUsd} className="mb-2 flex items-center gap-3 text-sm">
-                      <span className="w-16 shrink-0 text-right font-semibold">{fmtUsd(r.sizeUsd, 0)}</span>
-                      <div className="h-5 flex-1 rounded bg-slate-800">
-                        <div className={`h-5 rounded ${shortfallBarClass(r.executionShortfallPct)}`} style={{ width: `${Math.max(r.barW, 2)}%` }} />
-                      </div>
-                      <span className="w-20 shrink-0 font-bold">{fmtShortfall(r.executionShortfallPct)}</span>
-                      <span className="w-28 shrink-0 text-right text-slate-400">→ {fmtUsd(r.outUsd)}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Custom size */}
-                <div className="mt-5 rounded-xl border border-slate-700 p-4">
-                  <p className="text-sm font-bold">Try your own position size</p>
-                  <div className="mt-2 flex max-w-md gap-2">
-                    <input className="input" type="number" min={10} max={1000000} value={customSize} onChange={(e) => { customTouched.current = true; setCustomSize(e.target.value); }} placeholder="e.g. 25000" aria-label="Custom USD size" />
-                    <span className="self-center text-sm text-slate-400">USD</span>
-                  </div>
-                  {customLoading && <p className="mt-2 text-sm text-slate-400">Quoting live via Jupiter v2…</p>}
-                  {customError && !customLoading && (
-                    <p className="mt-2 text-sm text-red-300">Quote failed: {customError}</p>
-                  )}
-                  {customRow && !customLoading && (
-                    <p className="mt-2 text-sm">
-                      Selling <b>{fmtUsd(customRow.sizeUsd, 0)}</b> of {symbol} → receive <b className="text-emerald-300">{fmtUsd(customRow.outUsd)}</b>
-                      {" "}({fmtShortfall(customRow.executionShortfallPct)} {shortfallLabel(customRow.executionShortfallPct)}, fee {customRow.feeBps} bps informational, router {customRow.router ?? "—"}, effective price {fmtPrice(customRow.effectivePriceUsd)}).
-                    </p>
-                  )}
-                </div>
 
                 {/* Exit ladder */}
                 <div className="mt-5">
@@ -1002,9 +1163,134 @@ export default function Dashboard() {
                   <p className="mt-2 text-xs text-slate-500">Method: live Jupiter quotes at probe sizes (up to {fmtUsd(exit.maxTestedUsd, 0)}); bracketed thresholds get one verification quote at the estimated size. “At least” entries are capped — the largest tested size still fit, so the true maximum is unknown, not the number shown.</p>
                 </div>
               </>
+            ) : exitError ? (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-4">
+                <p className="text-sm font-semibold text-amber-300">Jupiter exit quotes unavailable for ${symbol}</p>
+                <p className="mt-1 text-xs text-slate-300">{exitError}</p>
+                <p className="mt-1 text-xs text-slate-400">CoinGecko pool depth, OHLCV, trades, and Solana RPC checks above remain live and unaffected.</p>
+                <button className="btn !min-h-9 !px-3 !py-1 mt-3 text-xs" onClick={() => loadExitOnly(mint)}>Retry Jupiter quotes</button>
+              </div>
             ) : (
-              <div className="skeleton h-32 w-full" />
+              <div className="space-y-3">
+                <p className="text-xs text-sky-300">Quoting live Jupiter v2 exit curve &amp; ladder probes for ${symbol}…</p>
+                <div className="skeleton h-32 w-full" />
+              </div>
             )}
+          </section>
+
+          {/* Multi-Pool Venue Fragility & Liquidity Forensics (directly after Exit Sim, matching jump-nav) */}
+          <section id="fragility" className="mb-6 grid gap-4 lg:grid-cols-2">
+            <div className="card p-4 sm:p-5">
+              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-lg font-bold">Multi-pool fragility &amp; market regime</h2>
+                {fragility && fragility.volumeToReserveRatio != null && (
+                  <span className="text-xs text-slate-400 tabular-nums">
+                    24h Vol/LP turnover: <b className="text-slate-200">{fragility.volumeToReserveRatio.toFixed(2)}×</b>
+                  </span>
+                )}
+              </div>
+              {topPool ? (
+                <>
+                  {/* Stacked DEX Venue Share Bar */}
+                  {fragility && fragility.dexBreakdown.length > 0 && (
+                    <div className="mb-4">
+                      <p className="mb-1.5 text-xs text-slate-400">
+                        Tracked reserve by DEX ({fragility.poolCount} pools · total {fmtUsdFull(fragility.totalTrackedReserveUsd)})
+                      </p>
+                      <div className="flex h-3.5 overflow-hidden rounded-full bg-slate-800">
+                        {fragility.dexBreakdown.map((d, i) => (
+                          <div
+                            key={d.dex}
+                            style={{ width: `${Math.max(2, d.sharePct)}%`, backgroundColor: DEX_COLORS[i % DEX_COLORS.length] }}
+                            title={`${d.dex}: ${fmtUsdFull(d.reserveUsd)} (${fmtPct(d.sharePct, 1)})`}
+                          />
+                        ))}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300 tabular-nums">
+                        {fragility.dexBreakdown.slice(0, 5).map((d, i) => (
+                          <span key={d.dex} className="inline-flex items-center gap-1">
+                            <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: DEX_COLORS[i % DEX_COLORS.length] }} />
+                            <b>{d.dex}</b> {fmtPct(d.sharePct, 1)} ({fmtUsdFull(d.reserveUsd)})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Top tracked pools mini-table */}
+                  {analyze.pools.length > 1 && (
+                    <div className="mb-4 overflow-x-auto">
+                      <table className="w-full text-xs tabular-nums">
+                        <thead>
+                          <tr className="border-b border-slate-700 text-left text-[10px] uppercase text-slate-400">
+                            <th className="py-1.5 pr-2">Pool</th>
+                            <th className="py-1.5 pr-2">DEX</th>
+                            <th className="py-1.5 pr-2 text-right">Reserve</th>
+                            <th className="py-1.5 pr-2 text-right">Share</th>
+                            <th className="py-1.5 text-right">24h Vol</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {analyze.pools.slice(0, 6).map((p) => {
+                            const share = fragility && fragility.totalTrackedReserveUsd > 0 && p.reserveUsd != null
+                              ? (p.reserveUsd / fragility.totalTrackedReserveUsd) * 100
+                              : null;
+                            return (
+                              <tr key={p.id} className="border-b border-slate-800/80">
+                                <td className="py-1.5 pr-2 font-semibold text-slate-200">{p.name}</td>
+                                <td className="py-1.5 pr-2 text-slate-400">{p.dex ?? "—"}</td>
+                                <td className="py-1.5 pr-2 text-right">{fmtUsdFull(p.reserveUsd)}</td>
+                                <td className="py-1.5 pr-2 text-right text-slate-300">{share != null ? fmtPct(share, 1) : "—"}</td>
+                                <td className="py-1.5 text-right text-slate-400">{fmtUsdFull(p.volume24hUsd)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {buyShare != null && (
+                    <div className="mt-3">
+                      <p className="mb-1 text-xs text-slate-400">Top-pool 24h buy / sell balance: {fmtPct(buyShare, 1)} buys</p>
+                      <div className="flex h-3 overflow-hidden rounded">
+                        <div className="bg-emerald-500" style={{ width: `${buyShare}%` }} />
+                        <div className="bg-red-500" style={{ width: `${100 - buyShare}%` }} />
+                      </div>
+                      <p className="mt-1 text-xs text-slate-500">{buys.toLocaleString()} buys vs {sells.toLocaleString()} sells in 24h — {buyShare > 55 ? "buy-dominant" : buyShare < 45 ? "sell-dominant — exit pressure" : "roughly balanced"}.</p>
+                    </div>
+                  )}
+
+                  <OhlcvChart
+                    ohlcv24h={topPool.ohlcv24h}
+                    ohlcv7d={topPool.ohlcv7d ?? topPool.ohlcv24h}
+                    regime={regime}
+                  />
+                </>
+              ) : <p className="text-sm text-slate-400">No pool data returned by CoinGecko for this token.</p>}
+            </div>
+
+            <div className="card p-4 sm:p-5">
+              <h2 className="mb-3 text-lg font-bold">Recent trades — top pool</h2>
+              {topPool && topPool.trades.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-sm tabular-nums">
+                    <thead><tr className="border-b border-slate-700 text-left text-xs uppercase text-slate-400"><th className="py-1.5 pr-2">Time</th><th className="py-1.5 pr-2">Side</th><th className="py-1.5 pr-2">USD</th><th className="py-1.5">Tx</th></tr></thead>
+                    <tbody>
+                      {topPool.trades.map((t, i) => (
+                        <tr key={`${t.txHash ?? "no-tx"}-${i}`} className="border-b border-slate-800">
+                          <td className="py-1.5 pr-2 text-slate-300">{t.blockTimestamp ? fmtTime(t.blockTimestamp) : "—"}</td>
+                          <td className={`py-1.5 pr-2 font-bold ${t.kind === "buy" ? "text-emerald-400" : t.kind === "sell" ? "text-red-400" : "text-slate-300"}`}>{t.kind}</td>
+                          <td className="py-1.5 pr-2">{t.volumeUsd != null ? fmtUsd(t.volumeUsd) : "—"}</td>
+                          <td className="py-1.5"><a className="mono text-xs text-sky-400 underline" href={`https://solscan.io/tx/${t.txHash}`} target="_blank" rel="noreferrer">{t.txHash ? truncMint(t.txHash) : "—"}</a></td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : <p className="text-sm text-slate-400">No recent trades returned by CoinGecko for this pool.</p>}
+              <p className="mt-3 text-xs text-slate-500">Live swaps from CoinGecko Onchain API ({topPool?.name ?? "top pool"}). Full multi-pool reserve distribution is shown beside this table.</p>
+            </div>
           </section>
 
           {/* Cross-token comparison */}
@@ -1012,13 +1298,30 @@ export default function Dashboard() {
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold">Cross-token comparison — same USD sizes, live quotes</h2>
               <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={compareLoading}
+                  className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                  onClick={() => {
+                    const rwaList = SOLANA_RWA_TOKENS.slice(0, 3).map((t) => t.mint).join(", ");
+                    setCompareMints(rwaList);
+                    loadCompareMints(rwaList);
+                  }}
+                >
+                  Compare xStocks RWAs (SPYx / NVDAx / TSLAx) →
+                </button>
                 {!KNOWN_TOKENS.some((k) => k.mint === mint) && analyze && (
                   <button
                     type="button"
-                    className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
-                    onClick={() => setCompareMints(`${mint}, ${KNOWN_TOKENS[1].mint}, ${KNOWN_TOKENS[2].mint}`)}
+                    disabled={compareLoading}
+                    className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+                    onClick={() => {
+                      const customList = `${mint}, ${KNOWN_TOKENS[1].mint}, ${KNOWN_TOKENS[2].mint}`;
+                      setCompareMints(customList);
+                      loadCompareMints(customList);
+                    }}
                   >
-                    Stage ${symbol} vs BONK &amp; JUP
+                    Compare ${symbol} vs BONK &amp; JUP →
                   </button>
                 )}
                 <span className="text-xs text-slate-400">STONK vs BONK vs JUP by default; any 2–5 mints</span>
@@ -1147,36 +1450,56 @@ export default function Dashboard() {
                   {wallet.coverage.nativeSolIncluded === false ? " · native SOL excluded" : ""}
                   {wallet.coverage.scanTruncated ? " · RPC scan cap reached" : ""}.
                 </p>
-                {wallet.holdings.length > 0 && (
-                  <div className="mt-3 overflow-x-auto" tabIndex={0} role="region" aria-label="Wallet holdings table; scroll horizontally on narrow screens">
-                    <table className="w-full min-w-[720px] text-sm tabular-nums">
-                      <thead>
-                        <tr className="border-b border-slate-700 text-left text-xs uppercase tracking-wide text-slate-400">
-                          <th className="py-2 pr-2">Token</th><th className="py-2 pr-2 text-right">Balance</th><th className="py-2 pr-2 text-right">Value</th><th className="py-2 pr-2 text-right">Quoted receive (sell all)</th><th className="py-2 pr-2 text-right">Shortfall</th><th className="py-2">Status / route</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {wallet.holdings.map((h) => (
-                          <tr key={h.mint} className="border-b border-slate-800">
-                            <td className="py-2 pr-2 font-bold">
-                              ${h.symbol}
-                              <span className="mono block text-[10px] font-normal text-slate-500">{truncMint(h.mint)}</span>
-                            </td>
-                            <td className="whitespace-nowrap py-2 pr-2 text-right mono text-xs">{h.isStablecoin ? h.balanceUi.toLocaleString("en-US", { maximumSignificantDigits: 6 }) : fmtNum(h.balanceUi, 2)}</td>
-                            <td className="whitespace-nowrap py-2 pr-2 text-right">{h.isStablecoin ? fmtUsdAdaptive(h.valueUsd) : h.valueUsd != null ? fmtUsd(h.valueUsd) : "—"}</td>
-                            <td className="whitespace-nowrap py-2 pr-2 text-right font-bold text-emerald-300">{h.isStablecoin ? fmtUsdAdaptive(h.outUsd) : h.outUsd != null ? fmtUsd(h.outUsd) : "—"}</td>
-                            <td className={`whitespace-nowrap py-2 pr-2 text-right font-bold ${shortfallClass(h.executionShortfallPct)}`}>{h.executionShortfallPct != null ? fmtShortfall(h.executionShortfallPct) : "—"}</td>
-                            <td className="py-2 text-xs">
-                              <span className="font-semibold">{walletRouteLabel(h)}</span>
-                              {h.router ? ` · ${h.router}` : ""}
-                              {h.note ? <span className="block text-slate-500">{h.note}</span> : null}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                {wallet.holdings.length > 0 && (() => {
+                  const primaryHoldings = wallet.holdings.filter(
+                    (h) => h.route === "ok" || h.isStablecoin || (h.valueUsd != null && h.valueUsd >= 0.01)
+                  );
+                  const hiddenCount = wallet.holdings.length - primaryHoldings.length;
+                  const visibleHoldings = showAllWalletHoldings || primaryHoldings.length === 0 ? wallet.holdings : primaryHoldings;
+                  return (
+                    <>
+                      <div className="mt-3 overflow-x-auto" tabIndex={0} role="region" aria-label="Wallet holdings table; scroll horizontally on narrow screens">
+                        <table className="w-full min-w-[720px] text-sm tabular-nums">
+                          <thead>
+                            <tr className="border-b border-slate-700 text-left text-xs uppercase tracking-wide text-slate-400">
+                              <th className="py-2 pr-2">Token</th><th className="py-2 pr-2 text-right">Balance</th><th className="py-2 pr-2 text-right">Value</th><th className="py-2 pr-2 text-right">Quoted receive (sell all)</th><th className="py-2 pr-2 text-right">Shortfall</th><th className="py-2">Status / route</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {visibleHoldings.map((h) => (
+                              <tr key={h.mint} className="border-b border-slate-800">
+                                <td className="py-2 pr-2 font-bold">
+                                  ${h.symbol}
+                                  <span className="mono block text-[10px] font-normal text-slate-500">{truncMint(h.mint)}</span>
+                                </td>
+                                <td className="whitespace-nowrap py-2 pr-2 text-right mono text-xs">{h.isStablecoin ? h.balanceUi.toLocaleString("en-US", { maximumSignificantDigits: 6 }) : fmtNum(h.balanceUi, 2)}</td>
+                                <td className="whitespace-nowrap py-2 pr-2 text-right">{h.isStablecoin ? fmtUsdAdaptive(h.valueUsd) : h.valueUsd != null ? fmtUsd(h.valueUsd) : "—"}</td>
+                                <td className="whitespace-nowrap py-2 pr-2 text-right font-bold text-emerald-300">{h.isStablecoin ? fmtUsdAdaptive(h.outUsd) : h.outUsd != null ? fmtUsd(h.outUsd) : "—"}</td>
+                                <td className={`whitespace-nowrap py-2 pr-2 text-right font-bold ${shortfallClass(h.executionShortfallPct)}`}>{h.executionShortfallPct != null ? fmtShortfall(h.executionShortfallPct) : "—"}</td>
+                                <td className="py-2 text-xs">
+                                  <span className="font-semibold">{walletRouteLabel(h)}</span>
+                                  {h.router ? ` · ${h.router}` : ""}
+                                  {h.note ? <span className="block text-slate-500">{h.note}</span> : null}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {hiddenCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setShowAllWalletHoldings((v) => !v)}
+                          className="mt-2 rounded-lg border border-slate-700 bg-slate-900/70 px-3 py-1.5 text-xs font-semibold text-slate-300 hover:border-slate-500 hover:text-white"
+                        >
+                          {showAllWalletHoldings
+                            ? `Hide ${hiddenCount} unpriced / dust / unquoted holding(s)`
+                            : `Show ${hiddenCount} unpriced / dust / unquoted holding(s) (transparent full scan)`}
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
                 {wallet.issues.length > 0 && (
                   <div className="mt-3">
                     <p className="text-sm font-bold text-amber-300">Partial coverage — disclosed issues (never counted as zero):</p>
@@ -1241,126 +1564,6 @@ export default function Dashboard() {
             )}
           </section>
 
-          {/* Multi-Pool Venue Fragility & Liquidity Forensics */}
-          <section id="fragility" className="mb-6 grid gap-4 lg:grid-cols-2">
-            <div className="card p-4 sm:p-5">
-              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-                <h2 className="text-lg font-bold">Multi-pool fragility &amp; market regime</h2>
-                {fragility && fragility.volumeToReserveRatio != null && (
-                  <span className="text-xs text-slate-400 tabular-nums">
-                    24h Vol/LP turnover: <b className="text-slate-200">{fragility.volumeToReserveRatio.toFixed(2)}×</b>
-                  </span>
-                )}
-              </div>
-              {topPool ? (
-                <>
-                  {/* Stacked DEX Venue Share Bar */}
-                  {fragility && fragility.dexBreakdown.length > 0 && (
-                    <div className="mb-4">
-                      <p className="mb-1.5 text-xs text-slate-400">
-                        Tracked reserve by DEX ({fragility.poolCount} pools · total {fmtUsdFull(fragility.totalTrackedReserveUsd)})
-                      </p>
-                      <div className="flex h-3.5 overflow-hidden rounded-full bg-slate-800">
-                        {fragility.dexBreakdown.map((d, i) => (
-                          <div
-                            key={d.dex}
-                            style={{ width: `${Math.max(2, d.sharePct)}%`, backgroundColor: DEX_COLORS[i % DEX_COLORS.length] }}
-                            title={`${d.dex}: ${fmtUsdFull(d.reserveUsd)} (${fmtPct(d.sharePct, 1)})`}
-                          />
-                        ))}
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300 tabular-nums">
-                        {fragility.dexBreakdown.slice(0, 5).map((d, i) => (
-                          <span key={d.dex} className="inline-flex items-center gap-1">
-                            <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: DEX_COLORS[i % DEX_COLORS.length] }} />
-                            <b>{d.dex}</b> {fmtPct(d.sharePct, 1)} ({fmtUsdFull(d.reserveUsd)})
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Top tracked pools mini-table */}
-                  {analyze.pools.length > 1 && (
-                    <div className="mb-4 overflow-x-auto">
-                      <table className="w-full text-xs tabular-nums">
-                        <thead>
-                          <tr className="border-b border-slate-700 text-left text-[10px] uppercase text-slate-400">
-                            <th className="py-1.5 pr-2">Pool</th>
-                            <th className="py-1.5 pr-2">DEX</th>
-                            <th className="py-1.5 pr-2 text-right">Reserve</th>
-                            <th className="py-1.5 pr-2 text-right">Share</th>
-                            <th className="py-1.5 text-right">24h Vol</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {analyze.pools.slice(0, 6).map((p) => {
-                            const share = fragility && fragility.totalTrackedReserveUsd > 0 && p.reserveUsd != null
-                              ? (p.reserveUsd / fragility.totalTrackedReserveUsd) * 100
-                              : null;
-                            return (
-                              <tr key={p.id} className="border-b border-slate-800/80">
-                                <td className="py-1.5 pr-2 font-semibold text-slate-200">{p.name}</td>
-                                <td className="py-1.5 pr-2 text-slate-400">{p.dex ?? "—"}</td>
-                                <td className="py-1.5 pr-2 text-right">{fmtUsdFull(p.reserveUsd)}</td>
-                                <td className="py-1.5 pr-2 text-right text-slate-300">{share != null ? fmtPct(share, 1) : "—"}</td>
-                                <td className="py-1.5 text-right text-slate-400">{fmtUsdFull(p.volume24hUsd)}</td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )}
-
-                  {buyShare != null && (
-                    <div className="mt-3">
-                      <p className="mb-1 text-xs text-slate-400">Top-pool 24h buy / sell balance: {fmtPct(buyShare, 1)} buys</p>
-                      <div className="flex h-3 overflow-hidden rounded">
-                        <div className="bg-emerald-500" style={{ width: `${buyShare}%` }} />
-                        <div className="bg-red-500" style={{ width: `${100 - buyShare}%` }} />
-                      </div>
-                      <p className="mt-1 text-xs text-slate-500">{buys.toLocaleString()} buys vs {sells.toLocaleString()} sells in 24h — {buyShare > 55 ? "buy-dominant" : buyShare < 45 ? "sell-dominant — exit pressure" : "roughly balanced"}.</p>
-                    </div>
-                  )}
-
-                  <OhlcvChart
-                    ohlcv24h={topPool.ohlcv24h}
-                    ohlcv7d={topPool.ohlcv7d ?? topPool.ohlcv24h}
-                    regime={regime}
-                  />
-                </>
-              ) : <p className="text-sm text-slate-400">No pool data returned by CoinGecko for this token.</p>}
-            </div>
-
-            <div className="card p-4 sm:p-5">
-              <h2 className="mb-3 text-lg font-bold">Recent trades — top pool</h2>
-              {topPool && topPool.trades.length > 0 ? (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead><tr className="border-b border-slate-700 text-left text-xs uppercase text-slate-400"><th className="py-1.5 pr-2">Time</th><th className="py-1.5 pr-2">Side</th><th className="py-1.5 pr-2">USD</th><th className="py-1.5">Tx</th></tr></thead>
-                    <tbody>
-                      {topPool.trades.map((t, i) => (
-                        <tr key={`${t.txHash ?? "no-tx"}-${i}`} className="border-b border-slate-800">
-                          <td className="py-1.5 pr-2 text-slate-300">{t.blockTimestamp ? fmtTime(t.blockTimestamp) : "—"}</td>
-                          <td className={`py-1.5 pr-2 font-bold ${t.kind === "buy" ? "text-emerald-400" : t.kind === "sell" ? "text-red-400" : "text-slate-300"}`}>{t.kind}</td>
-                          <td className="py-1.5 pr-2">{t.volumeUsd != null ? fmtUsd(t.volumeUsd) : "—"}</td>
-                          <td className="py-1.5"><a className="mono text-xs text-sky-400 underline" href={`https://solscan.io/tx/${t.txHash}`} target="_blank" rel="noreferrer">{t.txHash ? truncMint(t.txHash) : "—"}</a></td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              ) : <p className="text-sm text-slate-400">No recent trades returned by CoinGecko for this pool.</p>}
-              <p className="mt-3 text-xs text-slate-500">All trades are live from CoinGecko onchain. Other pools for this token:</p>
-              <ul className="mt-1 space-y-1 text-xs text-slate-400">
-                {analyze.pools.slice(1, 4).map((p) => (
-                  <li key={p.id}>• {p.name} — reserve {fmtUsdFull(p.reserveUsd)}, 24h vol {fmtUsdFull(p.volume24hUsd)}</li>
-                ))}
-              </ul>
-            </div>
-          </section>
-
           {/* Embed + share */}
           <section id="share" className="card mb-6 p-4 sm:p-5">
             <h2 className="mb-3 text-lg font-bold">Share &amp; embed</h2>
@@ -1396,7 +1599,7 @@ export default function Dashboard() {
               <li>Exit quotes: <b>Jupiter Swap API v2</b> — <span className="mono text-xs">GET /swap/v2/order</span> without a taker (quote-only, transaction: null). No wallet connection, no signing, no on-chain transaction. Quotes are not executed transactions.</li>
               <li>Estimated execution shortfall = (USD sold − USDC received) / USD sold, against the CoinGecko spot reference price at fetch time. Positive = cost; negative = price improvement (the routed quote beat the spot reference). It includes fee + routing + effective price — that is why it is larger than Jupiter&apos;s priceImpactPct, which is shown as reported for transparency.</li>
               <li>Fee: Jupiter&apos;s platform fee is already included in the quote and deducted automatically (Jupiter docs), so the fee shown is informational only and is never subtracted from the amount received. Net proceeds = USDC received (<span className="mono text-xs">totalOutputAmount</span> when present, else <span className="mono text-xs">outAmount</span>).</li>
-              <li>Decimals are cross-checked between CoinGecko and Solana RPC <span className="mono text-xs">getTokenSupply</span>; a mismatch refuses exit sizing instead of silently picking one value.</li>
+              <li>Decimals and SPL / Token-2022 mint &amp; freeze authorities (including transfer-fee and permanent-delegate extensions) are read directly via Solana JSON-RPC <span className="mono text-xs">getAccountInfo(jsonParsed)</span> (with <span className="mono text-xs">getTokenSupply</span> fallback) and cross-checked against CoinGecko; a decimal mismatch refuses exit sizing instead of silently picking one value.</li>
               <li>Exit ladder: bounded live Jupiter probe quotes (grid $250 / $1k / $5k / $25k / $100k, + $200k only if $100k still fits 10%), stopping once shortfall exceeds 10%. Bracketed thresholds get one verification quote at the estimated size. Capped entries are “at least” the largest tested size — not a true maximum. Server cache is 60s; Jupiter keyless requests are serialized at 0.5 RPS (2.1s spacing) with bounded Retry-After/backoff, deduplicated in-flight, and optional <span className="mono text-xs">JUPITER_API_KEY</span> (free key = 1 RPS). This limiter is process-local; it does not coordinate separate serverless instances.</li>
               <li>Comparison: identical USD sizes per token, cheapest token per size, insights computed from the live numbers. Wallet analysis is read-only via Solana RPC <span className="mono text-xs">getTokenAccountsByOwner</span> for classic + Token-2022, then CoinGecko <span className="mono text-xs">tokens/multi</span> batch pricing. Up to 100 mints are priced, up to 10 market holdings quoted; every omitted, unpriced, rate-limited, timed-out, no-route or decimals-conflict holding is disclosed separately and never counted as zero. Existing USDC is counted at nominal value and is not quoted. Native SOL is outside this SPL-token scan.</li>
               <li>Holder concentration prefers CoinGecko <span className="mono text-xs">top_holders</span> (Analyst+, wallet addresses/labels). If unavailable, it falls back to Solana RPC <span className="mono text-xs">getTokenLargestAccounts</span> raw token accounts. Neither is a verified beneficial-ownership breakdown: one owner can control several accounts and program/liquidity-vault accounts may have unknown owners; account concentration can understate owner concentration and is never an upper bound.</li>

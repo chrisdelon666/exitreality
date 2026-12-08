@@ -463,6 +463,21 @@ export async function analyzeWallet(
     (scan.scanTruncated ? "The RPC hit its 1,000-account scan cap, so coverage is not claimed as complete. " : "") +
     "Unpriced, conflicting, rate-limited, timed-out and no-route holdings are excluded from proceeds and shortfall — never counted as zero.";
 
+  // Sort holdings for clean display: quoted & nominal USDC holdings first by USD value,
+  // followed by other priced holdings, followed by unpriced/omitted dust.
+  const routePriority = (h: WalletHolding): number => {
+    if (h.route === "ok") return 0;
+    if (h.isStablecoin) return 1;
+    if (h.valueUsd != null && h.valueUsd > 0) return 2;
+    return 3;
+  };
+  holdings.sort((a, b) => {
+    const pa = routePriority(a);
+    const pb = routePriority(b);
+    if (pa !== pb) return pa - pb;
+    return (b.valueUsd ?? -1) - (a.valueUsd ?? -1);
+  });
+
   return {
     address,
     fetchedAt,

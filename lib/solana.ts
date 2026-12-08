@@ -38,6 +38,82 @@ async function rpcPost(method: string, params: unknown[]): Promise<any | null> {
   return null;
 }
 
+export interface MintAuthorities {
+  program: "spl-token" | "spl-token-2022" | string | null;
+  mintAuthority: string | null;
+  freezeAuthority: string | null;
+  mintAuthorityRevoked: boolean;
+  freezeAuthorityRevoked: boolean;
+  hasTransferFeeExtension?: boolean;
+  hasPermanentDelegateExtension?: boolean;
+}
+
+export interface MintAccountInfo {
+  decimals: number | null;
+  uiAmount: number | null;
+  authorities: MintAuthorities | null;
+}
+
+/** Pure parser for Solana RPC getAccountInfo(jsonParsed) mint account data. */
+export function parseMintAuthorities(value: any): MintAuthorities | null {
+  const data = value?.data;
+  const info = data?.parsed?.info;
+  if (!info || typeof info !== "object") return null;
+  const owner = typeof value?.owner === "string" ? value.owner : null;
+  const rawProg = typeof data?.program === "string" ? data.program : null;
+  const program =
+    owner === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" || rawProg === "spl-token-2022"
+      ? "spl-token-2022"
+      : owner === "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA" || rawProg === "spl-token"
+      ? "spl-token"
+      : rawProg;
+  const mintAuthority = typeof info.mintAuthority === "string" && info.mintAuthority.length > 0 ? info.mintAuthority : null;
+  const freezeAuthority = typeof info.freezeAuthority === "string" && info.freezeAuthority.length > 0 ? info.freezeAuthority : null;
+  const exts = Array.isArray(info.extensions) ? info.extensions : [];
+  const hasTransferFeeExtension = exts.some((e: any) => e?.extension === "transferFeeConfig");
+  const hasPermanentDelegateExtension = exts.some((e: any) => e?.extension === "permanentDelegate");
+  return {
+    program,
+    mintAuthority,
+    freezeAuthority,
+    mintAuthorityRevoked: mintAuthority === null,
+    freezeAuthorityRevoked: freezeAuthority === null,
+    hasTransferFeeExtension,
+    hasPermanentDelegateExtension,
+  };
+}
+
+/**
+ * Single Solana RPC getAccountInfo(jsonParsed) call returning decimals, supply,
+ * and SPL/Token-2022 authorities in 1 request (eliminating redundant getTokenSupply).
+ */
+export async function rpcGetMintInfo(mint: string): Promise<MintAccountInfo | null> {
+  try {
+    const result = await rpcPost("getAccountInfo", [mint, { encoding: "jsonParsed", commitment: "confirmed" }]);
+    const value = result?.value;
+    if (!value) return null;
+    const info = value?.data?.parsed?.info;
+    const decimals = info?.decimals != null ? Number(info.decimals) : null;
+    const supplyRaw = info?.supply != null ? Number(info.supply) : null;
+    const uiAmount =
+      supplyRaw != null && decimals != null && Number.isFinite(supplyRaw)
+        ? supplyRaw / 10 ** decimals
+        : null;
+    return {
+      decimals: decimals != null && Number.isFinite(decimals) ? decimals : null,
+      uiAmount,
+      authorities: parseMintAuthorities(value),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function rpcGetMintAuthorities(mint: string): Promise<MintAuthorities | null> {
+  const info = await rpcGetMintInfo(mint);
+  return info?.authorities ?? null;
+}
+
 export async function rpcGetTokenSupply(
   mint: string
 ): Promise<{ decimals: number; uiAmount: number | null; slot: number | null } | null> {
