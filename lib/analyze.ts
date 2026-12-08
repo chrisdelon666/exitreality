@@ -17,6 +17,12 @@ import {
 import { rpcGetTokenSupply } from "./solana";
 import { knownToken } from "./tokens";
 import { resolveDecimals } from "./math";
+import {
+  computeMarketRegime,
+  computePoolFragility,
+  type MarketRegimeSummary,
+  type PoolFragilitySummary,
+} from "./fragility";
 
 export interface AnalyzeData {
   mint: string;
@@ -31,7 +37,11 @@ export interface AnalyzeData {
    *  only getExit refuses to proceed and throws. */
   decimalsConflict: boolean;
   pools: CgPool[];
-  topPool: (CgPool & { trades: CgTrade[]; ohlcv24h: CgOhlcvPoint[] }) | null;
+  topPool: (CgPool & { trades: CgTrade[]; ohlcv24h: CgOhlcvPoint[]; ohlcv7d: CgOhlcvPoint[] }) | null;
+  /** Multi-pool liquidity dispersion, venue HHI, and unlocked top-pool pull stress. */
+  fragility: PoolFragilitySummary;
+  /** 7-day (168h) CoinGecko OHLCV volatility, drawdown, and regime metrics. */
+  regime: MarketRegimeSummary;
   /** Capability of the configured plan, not proof that this token has holder data. */
   holdersAvailable: boolean;
   holdersPlan: "demo" | "pro";
@@ -69,18 +79,24 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
     priceChange24hPct: token.priceChange24hPct ?? top?.priceChange24hPct ?? null,
   };
 
-  // Top-pool detail + trades + OHLCV in parallel (raw address, no solana_ prefix).
+  // Top-pool detail + trades + 168h (7d) OHLCV in parallel (same 1 CoinGecko call as 24h).
   let topPool: AnalyzeData["topPool"] = null;
   if (top) {
-    const [detail, trades, ohlcv] = await Promise.all([
+    const [detail, trades, ohlcv168] = await Promise.all([
       cgGetPool(top.address).catch(() => null),
       cgGetPoolTrades(top.address, 10).catch(() => [] as CgTrade[]),
-      cgGetPoolOhlcv(top.address, 24).catch(() => [] as CgOhlcvPoint[]),
+      cgGetPoolOhlcv(top.address, 168).catch(() => [] as CgOhlcvPoint[]),
     ]);
     if (detail == null) complete = false;
     const merged: CgPool = { ...top, ...(detail ?? {}) };
-    topPool = { ...merged, trades, ohlcv24h: ohlcv };
+    const sortedAsc = [...ohlcv168].sort((a, b) => a.t - b.t);
+    const ohlcv24h = sortedAsc.slice(-24);
+    topPool = { ...merged, trades, ohlcv24h, ohlcv7d: sortedAsc };
   }
+
+  const poolsWithDetail = topPool && pools.length > 0 ? [topPool, ...pools.slice(1)] : pools;
+  const fragility = computePoolFragility(poolsWithDetail, topPool?.lockedLiquidityPct ?? null);
+  const regime = computeMarketRegime(topPool?.ohlcv7d ?? []);
 
   const rpc = await rpcGetTokenSupply(mint).catch(() => null);
   const plan = coingeckoPlanInfo();
@@ -104,6 +120,8 @@ export async function getAnalyzeUncached(mint: string): Promise<AnalyzeData> {
     decimalsConflict: resolved.conflict,
     pools,
     topPool,
+    fragility,
+    regime,
     holdersAvailable: plan.holdersAvailable,
     holdersPlan: plan.plan,
     complete,

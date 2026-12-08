@@ -13,6 +13,30 @@ import {
   shortfallTone,
   shortfallLabel,
 } from "@/lib/math";
+import {
+  computeExitIntelligence,
+  type MarketRegimeSummary,
+  type PoolFragilitySummary,
+} from "@/lib/fragility";
+import { ExitCurveChart } from "@/components/ExitCurveChart";
+import { OhlcvChart } from "@/components/OhlcvChart";
+import { ShareCardButton } from "@/components/ShareCardButton";
+
+interface DiscoveredToken {
+  mint: string;
+  symbol: string;
+  name: string;
+  poolName: string;
+  dex: string | null;
+  priceUsd: number | null;
+  reserveUsd: number | null;
+  fdvUsd: number | null;
+  volume24hUsd: number | null;
+  priceChange24hPct: number | null;
+}
+
+const SAMPLE_WALLET_ADDRESS = "HcUQ11jpBUCj3tE2TdxR3JXtEbEaRqrxCe8h1pzQLM8q";
+const DEX_COLORS = ["#10b981", "#38bdf8", "#a78bfa", "#f59e0b", "#f472b6", "#94a3b8"];
 
 // ---- Types (mirror of server payloads; numbers are live, never fabricated) ----
 interface AnalyzePayload {
@@ -29,7 +53,10 @@ interface AnalyzePayload {
     txns24h: { buys: number; sells: number; buyers: number; sellers: number } | null;
     trades: { kind: string; blockTimestamp: string | null; txHash: string | null; fromAddress: string | null; volumeUsd: number | null; priceUsd: number | null }[];
     ohlcv24h: { t: number; o: number; h: number; l: number; c: number; v: number }[];
+    ohlcv7d?: { t: number; o: number; h: number; l: number; c: number; v: number }[];
   };
+  fragility?: PoolFragilitySummary;
+  regime?: MarketRegimeSummary;
   holdersAvailable: boolean;
   source: string; fetchedAt: string;
 }
@@ -198,6 +225,12 @@ export default function Dashboard() {
   const [concentration, setConcentration] = useState<ConcentrationPayload | null>(null);
   const [concLoading, setConcLoading] = useState(false);
   const [briefBusy, setBriefBusy] = useState(false);
+  // Rank-1 discovery + search state (live CoinGecko Onchain API)
+  const [trending, setTrending] = useState<DiscoveredToken[]>([]);
+  const [searchResults, setSearchResults] = useState<DiscoveredToken[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchAbort = useRef<AbortController | null>(null);
   const loadGen = useRef(0);
   const loadAbort = useRef<AbortController | null>(null);
   const customGen = useRef(0);
@@ -281,10 +314,58 @@ export default function Dashboard() {
 
   const chooseMint = useCallback((m: string) => {
     setMint(m);
+    setSearchResults([]);
     const url = new URL(window.location.href);
     url.searchParams.set("mint", m);
     window.history.replaceState({}, "", url);
   }, []);
+
+  // Load live trending Solana long-tail tokens from CoinGecko Onchain API on mount
+  useEffect(() => {
+    let active = true;
+    fetch("/api/discover")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (active && Array.isArray(j?.data?.tokens)) setTrending(j.data.tokens.slice(0, 8));
+      })
+      .catch(() => {
+        /* non-blocking discovery strip */
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Live ticker/name search via CoinGecko /onchain/search/pools when input is not a full mint
+  useEffect(() => {
+    const q = mintInput.trim();
+    if (searchTimer.current) clearTimeout(searchTimer.current);
+    searchAbort.current?.abort();
+    if (q.length < 2 || isValidMint(q)) {
+      setSearchResults([]);
+      setSearchLoading(false);
+      return;
+    }
+    searchTimer.current = setTimeout(async () => {
+      const ctrl = new AbortController();
+      searchAbort.current = ctrl;
+      setSearchLoading(true);
+      try {
+        const r = await fetch(`/api/discover?${new URLSearchParams({ q }).toString()}`, { signal: ctrl.signal });
+        const j = await r.json();
+        if (r.ok && Array.isArray(j?.data?.tokens)) setSearchResults(j.data.tokens);
+        else setSearchResults([]);
+      } catch {
+        setSearchResults([]);
+      } finally {
+        setSearchLoading(false);
+      }
+    }, 350);
+    return () => {
+      if (searchTimer.current) clearTimeout(searchTimer.current);
+      searchAbort.current?.abort();
+    };
+  }, [mintInput]);
 
   // Custom size: debounced quote-only call. Ladder is disabled so one
   // position size costs one Jupiter quote, not the full ladder probe.
@@ -361,8 +442,8 @@ export default function Dashboard() {
     }
   }, [compareMints]);
 
-  const loadWallet = useCallback(async () => {
-    const addr = walletInput.trim();
+  const loadWalletAddress = useCallback(async (rawAddr: string) => {
+    const addr = rawAddr.trim();
     if (!isValidSolanaAddress(addr)) {
       setWalletError("Enter a valid Solana wallet address (base58, 32 bytes). Read-only — no signing, no connection.");
       return;
@@ -388,7 +469,9 @@ export default function Dashboard() {
     } finally {
       if (gen === walletGen.current) setWalletLoading(false);
     }
-  }, [walletInput]);
+  }, []);
+
+  const loadWallet = useCallback(() => loadWalletAddress(walletInput), [loadWalletAddress, walletInput]);
 
   const downloadBrief = useCallback(async () => {
     setBriefBusy(true);
@@ -425,19 +508,6 @@ export default function Dashboard() {
       barW: (Math.max(r.executionShortfallPct, 0) / max) * 100,
     }));
   }, [exit]);
-
-  const spark = useMemo(() => {
-    const pts = topPool?.ohlcv24h ?? [];
-    if (pts.length < 2) return null;
-    const closes = pts.map((p) => p.c);
-    const min = Math.min(...closes);
-    const max = Math.max(...closes);
-    const range = max - min || 1;
-    const W = 260, H = 64;
-    const d = closes.map((c, i) => `${i === 0 ? "M" : "L"}${((i / (closes.length - 1)) * W).toFixed(1)},${(H - 6 - ((c - min) / range) * (H - 12)).toFixed(1)}`).join(" ");
-    const up = closes[closes.length - 1] >= closes[0];
-    return { d, up };
-  }, [topPool]);
 
   const compareChart = useMemo(() => {
     if (!compare || compare.tokens.length === 0) return null;
@@ -493,6 +563,15 @@ export default function Dashboard() {
   const sells = topPool?.txns24h?.sells ?? 0;
   const buyShare = buys + sells > 0 ? (buys / (buys + sells)) * 100 : null;
   const lockedPct = topPool?.lockedLiquidityPct;
+  const fragility = analyze?.fragility ?? null;
+  const regime = analyze?.regime ?? null;
+  const exitIntel = useMemo(
+    () =>
+      analyze && exit
+        ? computeExitIntelligence(analyze.token.fdvUsd, exit.ladder, exit.rows, topPool?.reserveUsd ?? null)
+        : null,
+    [analyze, exit, topPool]
+  );
 
   return (
     <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
@@ -510,6 +589,19 @@ export default function Dashboard() {
         <div className="flex flex-col items-end gap-2">
           <div className="flex flex-wrap justify-end gap-2">
             <button className="btn" onClick={() => load(mint)} disabled={loading}>{loading ? "Refreshing…" : "↻ Refresh live"}</button>
+            {analyze && exit && (
+              <ShareCardButton
+                symbol={symbol}
+                mint={mint}
+                priceUsd={analyze.token.priceUsd}
+                fdvUsd={analyze.token.fdvUsd}
+                fetchedAt={fetchedAt}
+                rows={exit.rows}
+                probes={exit.probes}
+                fragility={fragility}
+                intel={exitIntel}
+              />
+            )}
             {analyze ? (
               <a className="btn" href={reportUrl}>Shareable report →</a>
             ) : (
@@ -538,7 +630,24 @@ export default function Dashboard() {
         </div>
       )}
 
-      {/* Token selector + dynamic mint */}
+      {/* Section quick-jump nav */}
+      <nav aria-label="Dashboard sections" className="mb-4 flex flex-wrap gap-1.5 text-xs">
+        {[
+          ["#overview", "Exit Reality"],
+          ["#exit-sim", "Exit Curve & Ladder"],
+          ["#fragility", "Multi-Pool Fragility"],
+          ["#compare", "Compare"],
+          ["#wallet", "Wallet Forensics"],
+          ["#concentration", "Concentration"],
+          ["#share", "Share & Embed"],
+        ].map(([href, label]) => (
+          <a key={href} href={href} className="rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-1.5 font-semibold text-slate-300 transition hover:border-emerald-500/60 hover:text-emerald-300">
+            {label}
+          </a>
+        ))}
+      </nav>
+
+      {/* Token selector + CoinGecko live search & trending long-tail discovery */}
       <section className="card mb-6 p-4">
         <div className="flex flex-wrap items-center gap-2">
           {KNOWN_TOKENS.map((t) => (
@@ -562,13 +671,13 @@ export default function Dashboard() {
           )}
         </div>
         <p className="mono mt-2 break-all text-[11px] leading-snug text-slate-500">Mint: {mint}</p>
-        <div className="mt-3 flex flex-wrap gap-2">
+        <div className="relative mt-3 flex flex-wrap gap-2">
           <input
             className="input min-w-0 flex-1"
             value={mintInput}
             onChange={(e) => { setMintInput(e.target.value); setMintInputError(null); }}
-            placeholder="Paste mint address…"
-            aria-label="Custom token mint address"
+            placeholder="Search Solana token by ticker/name (e.g. WIF, POPCAT, BONK) or paste mint address…"
+            aria-label="Search Solana token or paste mint address"
             spellCheck={false}
             autoCapitalize="none"
             autoCorrect="off"
@@ -577,15 +686,82 @@ export default function Dashboard() {
             className="btn btn-primary"
             onClick={() => {
               const m = mintInput.trim();
-              if (!isValidMint(m)) { setMintInputError("Not a valid Solana mint address (base58, 32 bytes)."); return; }
-              chooseMint(m);
+              if (isValidMint(m)) {
+                chooseMint(m);
+                return;
+              }
+              if (searchResults.length > 0) {
+                chooseMint(searchResults[0].mint);
+                setMintInput("");
+                return;
+              }
+              setMintInputError("Enter a valid 32-byte Solana mint address or select a live CoinGecko search match.");
             }}
           >
             Load token →
           </button>
         </div>
+        {(searchLoading || searchResults.length > 0) && (
+          <div className="mt-2 rounded-xl border border-slate-700 bg-slate-950/95 p-2">
+            {searchLoading ? (
+              <p className="px-2 py-1 text-xs text-slate-400">Searching Solana pools via CoinGecko Onchain API…</p>
+            ) : (
+              <ul className="divide-y divide-slate-800/80">
+                {searchResults.map((tok) => (
+                  <li key={tok.mint}>
+                    <button
+                      type="button"
+                      onClick={() => { chooseMint(tok.mint); setMintInput(""); setSearchResults([]); }}
+                      className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left text-xs hover:bg-slate-800/80"
+                    >
+                      <span className="min-w-0">
+                        <b className="text-slate-100">${tok.symbol}</b>
+                        <span className="ml-2 text-slate-400">{tok.name}</span>
+                        <span className="mono ml-2 text-[11px] text-slate-500">{truncMint(tok.mint)}</span>
+                      </span>
+                      <span className="shrink-0 tabular-nums text-slate-300">
+                        {tok.dex ? <span className="mr-2 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">{tok.dex}</span> : null}
+                        LP {fmtUsdFull(tok.reserveUsd)} · FDV {fmtUsdFull(tok.fdvUsd)}
+                      </span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
         {mintInputError && <p className="mt-2 text-sm text-red-300">{mintInputError}</p>}
-        <p className="mt-2 text-xs text-slate-500">Any Solana token can be loaded by mint. Unknown or untradeable mints fail with a clear message — no data is fabricated for them.</p>
+
+        {/* Live Trending Solana Long-Tail Discovery Bar (CoinGecko /trending_pools) */}
+        {trending.length > 0 && (
+          <div className="mt-3 border-t border-slate-800/80 pt-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wide text-emerald-300">
+                Live trending Solana long-tail (CoinGecko Onchain)
+              </span>
+              <span className="text-[11px] text-slate-500">Click any token to inspect real exit liquidity</span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {trending.map((t) => (
+                <button
+                  key={t.mint}
+                  type="button"
+                  onClick={() => chooseMint(t.mint)}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition ${
+                    mint === t.mint
+                      ? "border-emerald-400 bg-emerald-500/20 text-emerald-200"
+                      : "border-slate-700/80 bg-slate-900/70 text-slate-200 hover:border-emerald-500/50 hover:bg-slate-800"
+                  }`}
+                >
+                  <span className="font-bold">${t.symbol}</span>
+                  {t.dex && <span className="text-[10px] text-slate-400">{t.dex}</span>}
+                  {t.reserveUsd != null && <span className="text-[10px] tabular-nums text-slate-400">LP {fmtUsdFull(t.reserveUsd)}</span>}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <p className="mt-2 text-xs text-slate-500">Search any Solana token by ticker or paste any 32-byte mint. Unknown or untradeable mints fail cleanly — no data is fabricated.</p>
       </section>
 
       {loading && !analyze ? (
@@ -594,6 +770,87 @@ export default function Dashboard() {
         </div>
       ) : analyze ? (
         <>
+          {/* Exit Reality Intelligence Hero Synthesis */}
+          <section id="overview" className="card mb-6 border-emerald-500/35 bg-gradient-to-br from-[#0e1b29] via-[#0b1320] to-[#08121a] p-4 sm:p-5">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-widest text-emerald-400">
+                  Exit Reality Intelligence — Paper FDV vs. Realizable Solana Liquidity
+                </p>
+                <h2 className="mt-0.5 text-lg font-black text-slate-100 sm:text-xl">
+                  ${symbol} liquidity &amp; fragility diagnosis (live)
+                </h2>
+              </div>
+              {fragility && fragility.dispersionLabel !== "unavailable" && (
+                <span className={`rounded-full border px-3 py-1 text-xs font-bold ${
+                  fragility.dispersionLabel === "single-pool dominant"
+                    ? "border-red-500/50 bg-red-500/15 text-red-300"
+                    : fragility.dispersionLabel === "concentrated"
+                    ? "border-amber-500/50 bg-amber-500/15 text-amber-200"
+                    : "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                }`}>
+                  {fragility.dispersionLabel} · HHI {fragility.poolHhi?.toLocaleString() ?? "—"}
+                </span>
+              )}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-3.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Paper-to-Exit Multiple (≤5%)</p>
+                <p className="mt-1 text-2xl font-black tabular-nums text-emerald-300">
+                  {exitIntel?.paperToExitMultiple != null
+                    ? `${exitIntel.paperToExitIsUpperBound ? "≤ " : ""}${Math.round(exitIntel.paperToExitMultiple).toLocaleString()}×`
+                    : "—"}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {exitIntel?.exitCapacity5PctUsd != null && exitIntel.exitableFdvPct5 != null
+                    ? `Only ${exitIntel.paperToExitIsUpperBound ? "≥ " : ""}${exitIntel.exitableFdvPct5.toFixed(2)}% of FDV (${exitIntel.paperToExitIsUpperBound ? "≥ " : ""}${fmtUsdFull(exitIntel.exitCapacity5PctUsd)}) exits ≤5%`
+                    : "FDV ÷ live ≤5% exit capacity"}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-3.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Multi-Pool Tracked Depth</p>
+                <p className="mt-1 text-2xl font-black tabular-nums text-sky-300">
+                  {fragility && fragility.totalTrackedReserveUsd > 0 ? fmtUsdFull(fragility.totalTrackedReserveUsd) : "—"}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {fragility && fragility.poolCount > 0
+                    ? `${fragility.poolCount} pools across ${fragility.dexCount} DEXes · top pool ${fragility.topPoolSharePct != null ? fmtPct(fragility.topPoolSharePct, 1) : "—"}`
+                    : "CoinGecko tracked pools"}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-3.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Routing Advantage ($50K)</p>
+                <p className="mt-1 text-2xl font-black tabular-nums text-slate-100">
+                  {exitIntel?.routingAt50k?.depthMultiplier != null
+                    ? `${exitIntel.routingAt50k.depthMultiplier.toFixed(1)}×`
+                    : exitIntel?.routingAt50k != null
+                    ? fmtShortfall(exitIntel.routingAt50k.routedShortfallPct)
+                    : "—"}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {exitIntel?.routingAt50k?.usdcDeltaVsPoolOnly != null
+                    ? `${exitIntel.routingAt50k.usdcDeltaVsPoolOnly >= 0 ? "+" : ""}${fmtUsd(exitIntel.routingAt50k.usdcDeltaVsPoolOnly, 0)} vs single-pool x·y=k model`
+                    : "Routed Jupiter v2 vs top-pool model"}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-700/70 bg-slate-950/60 p-3.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Unlocked Top-Pool Exposure</p>
+                <p className={`mt-1 text-2xl font-black tabular-nums ${fragility?.topPoolPullStress.effectivelyUnlocked ? "text-red-400" : "text-slate-100"}`}>
+                  {fragility?.topPoolPullStress.effectivelyUnlocked && fragility.topPoolPullStress.pctTrackedLiquidityLost != null
+                    ? fmtPct(fragility.topPoolPullStress.pctTrackedLiquidityLost, 1)
+                    : lockedPct != null
+                    ? fmtPct(lockedPct, 2)
+                    : "—"}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {fragility?.topPoolPullStress.effectivelyUnlocked
+                    ? `If unlocked top pool pulls, ${fmtUsdFull(fragility.topPoolPullStress.remainingTrackedReserveUsd)} remains across other pools`
+                    : "Top pool locked share (CoinGecko)"}
+                </p>
+              </div>
+            </div>
+          </section>
+
           {/* KPI cards */}
           <section className="mb-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div className="card p-4">
@@ -638,7 +895,7 @@ export default function Dashboard() {
           </section>
 
           {/* Exit simulation */}
-          <section className="card mb-6 p-4 sm:p-5">
+          <section id="exit-sim" className="card mb-6 p-4 sm:p-5">
             <div className="mb-4 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold">Exit simulation — sell ${symbol} → USDC</h2>
               <span className="text-xs text-slate-400">Jupiter Swap API v2, quote-only (no wallet, no signing, no transaction)</span>
@@ -683,6 +940,17 @@ export default function Dashboard() {
                   ‡ Pool-only column is a single-pool x·y=k model estimate on the top pool only (impact ≈ 2 × size / reserve), shown for contrast — not a quote.
                   Router per quote: {exit.rows.map((r) => `${fmtUsd(r.sizeUsd, 0)}: ${r.router ?? "—"}`).join(" · ")}.
                 </p>
+
+                {/* Interactive Exit Liquidity Curve + Position Stress Slider */}
+                <ExitCurveChart
+                  symbol={symbol}
+                  probes={exit.probes}
+                  topPoolReserveUsd={exit.topPoolReserveUsd}
+                  onQuoteSize={(sz) => {
+                    customTouched.current = true;
+                    setCustomSize(String(sz));
+                  }}
+                />
 
                 {/* Shortfall bars */}
                 <div className="mt-5">
@@ -740,10 +1008,21 @@ export default function Dashboard() {
           </section>
 
           {/* Cross-token comparison */}
-          <section className="card mb-6 p-4 sm:p-5">
+          <section id="compare" className="card mb-6 p-4 sm:p-5">
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold">Cross-token comparison — same USD sizes, live quotes</h2>
-              <span className="text-xs text-slate-400">STONK vs BONK vs JUP by default; any 2–5 mints</span>
+              <div className="flex flex-wrap items-center gap-2">
+                {!KNOWN_TOKENS.some((k) => k.mint === mint) && analyze && (
+                  <button
+                    type="button"
+                    className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-semibold text-sky-300 hover:bg-sky-500/20"
+                    onClick={() => setCompareMints(`${mint}, ${KNOWN_TOKENS[1].mint}, ${KNOWN_TOKENS[2].mint}`)}
+                  >
+                    Stage ${symbol} vs BONK &amp; JUP
+                  </button>
+                )}
+                <span className="text-xs text-slate-400">STONK vs BONK vs JUP by default; any 2–5 mints</span>
+              </div>
             </div>
             <p className="mb-2 text-[11px] font-semibold text-slate-400">Data by <a className="underline" href="https://www.coingecko.com/en/api" target="_blank" rel="noreferrer">CoinGecko API</a> · quotes by Jupiter Swap API v2</p>
             <div className="flex flex-wrap gap-2">
@@ -818,10 +1097,23 @@ export default function Dashboard() {
           </section>
 
           {/* Wallet exit analysis */}
-          <section className="card mb-6 p-4 sm:p-5">
+          <section id="wallet" className="card mb-6 p-4 sm:p-5">
             <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold">Public wallet exit analysis — read-only</h2>
-              <span className="text-xs text-slate-400">No signing, no wallet connection, no private key — ever</span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                  disabled={walletLoading}
+                  onClick={() => {
+                    setWalletInput(SAMPLE_WALLET_ADDRESS);
+                    loadWalletAddress(SAMPLE_WALLET_ADDRESS);
+                  }}
+                >
+                  Try sample multi-token wallet →
+                </button>
+                <span className="text-xs text-slate-400">No signing, no wallet connection, no private key — ever</span>
+              </div>
             </div>
             <div className="flex flex-wrap gap-2">
               <input
@@ -899,7 +1191,7 @@ export default function Dashboard() {
           </section>
 
           {/* Holder concentration */}
-          <section className="card mb-6 p-4 sm:p-5">
+          <section id="concentration" className="card mb-6 p-4 sm:p-5">
             <h2 className="mb-3 text-lg font-bold">Holder concentration — ${symbol} {concentration ? `(${concentration.sourceKind === "coingecko-top-holders" ? "CoinGecko top holders" : concentration.sourceKind === "solana-rpc-token-accounts" ? "Solana RPC token accounts" : "unavailable"})` : ""}</h2>
             {concLoading && <p className="text-sm text-slate-400">Loading largest accounts…</p>}
             {concentration ? (
@@ -949,22 +1241,81 @@ export default function Dashboard() {
             )}
           </section>
 
-          {/* Forensics */}
-          <section className="mb-6 grid gap-4 lg:grid-cols-2">
+          {/* Multi-Pool Venue Fragility & Liquidity Forensics */}
+          <section id="fragility" className="mb-6 grid gap-4 lg:grid-cols-2">
             <div className="card p-4 sm:p-5">
-              <h2 className="mb-3 text-lg font-bold">Liquidity forensics — top pool</h2>
+              <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
+                <h2 className="text-lg font-bold">Multi-pool fragility &amp; market regime</h2>
+                {fragility && fragility.volumeToReserveRatio != null && (
+                  <span className="text-xs text-slate-400 tabular-nums">
+                    24h Vol/LP turnover: <b className="text-slate-200">{fragility.volumeToReserveRatio.toFixed(2)}×</b>
+                  </span>
+                )}
+              </div>
               {topPool ? (
                 <>
-                  <dl className="space-y-2 text-sm">
-                    <div className="flex justify-between"><dt className="text-slate-400">Pool</dt><dd className="font-semibold">{topPool.name} · {topPool.dex ?? "—"}</dd></div>
-                    <div className="flex justify-between"><dt className="text-slate-400">Reserve</dt><dd className="font-semibold">{fmtUsdFull(topPool.reserveUsd)}</dd></div>
-                    <div className="flex justify-between"><dt className="text-slate-400">24h volume</dt><dd className="font-semibold">{fmtUsdFull(topPool.volume24hUsd)}</dd></div>
-                    <div className="flex justify-between"><dt className="text-slate-400">Pool created</dt><dd className="font-semibold">{topPool.poolCreatedAt ? fmtDateTime(topPool.poolCreatedAt) : "—"}</dd></div>
-                    <div className="flex justify-between"><dt className="text-slate-400">Holder data</dt><dd className="font-semibold">{analyze.holdersAvailable ? "CoinGecko top_holders supported by plan (see concentration for actual source)" : "CoinGecko top_holders requires Analyst+; see concentration for the actual source"}</dd></div>
-                  </dl>
+                  {/* Stacked DEX Venue Share Bar */}
+                  {fragility && fragility.dexBreakdown.length > 0 && (
+                    <div className="mb-4">
+                      <p className="mb-1.5 text-xs text-slate-400">
+                        Tracked reserve by DEX ({fragility.poolCount} pools · total {fmtUsdFull(fragility.totalTrackedReserveUsd)})
+                      </p>
+                      <div className="flex h-3.5 overflow-hidden rounded-full bg-slate-800">
+                        {fragility.dexBreakdown.map((d, i) => (
+                          <div
+                            key={d.dex}
+                            style={{ width: `${Math.max(2, d.sharePct)}%`, backgroundColor: DEX_COLORS[i % DEX_COLORS.length] }}
+                            title={`${d.dex}: ${fmtUsdFull(d.reserveUsd)} (${fmtPct(d.sharePct, 1)})`}
+                          />
+                        ))}
+                      </div>
+                      <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-slate-300 tabular-nums">
+                        {fragility.dexBreakdown.slice(0, 5).map((d, i) => (
+                          <span key={d.dex} className="inline-flex items-center gap-1">
+                            <span className="inline-block h-2 w-2 rounded-full" style={{ backgroundColor: DEX_COLORS[i % DEX_COLORS.length] }} />
+                            <b>{d.dex}</b> {fmtPct(d.sharePct, 1)} ({fmtUsdFull(d.reserveUsd)})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Top tracked pools mini-table */}
+                  {analyze.pools.length > 1 && (
+                    <div className="mb-4 overflow-x-auto">
+                      <table className="w-full text-xs tabular-nums">
+                        <thead>
+                          <tr className="border-b border-slate-700 text-left text-[10px] uppercase text-slate-400">
+                            <th className="py-1.5 pr-2">Pool</th>
+                            <th className="py-1.5 pr-2">DEX</th>
+                            <th className="py-1.5 pr-2 text-right">Reserve</th>
+                            <th className="py-1.5 pr-2 text-right">Share</th>
+                            <th className="py-1.5 text-right">24h Vol</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {analyze.pools.slice(0, 6).map((p) => {
+                            const share = fragility && fragility.totalTrackedReserveUsd > 0 && p.reserveUsd != null
+                              ? (p.reserveUsd / fragility.totalTrackedReserveUsd) * 100
+                              : null;
+                            return (
+                              <tr key={p.id} className="border-b border-slate-800/80">
+                                <td className="py-1.5 pr-2 font-semibold text-slate-200">{p.name}</td>
+                                <td className="py-1.5 pr-2 text-slate-400">{p.dex ?? "—"}</td>
+                                <td className="py-1.5 pr-2 text-right">{fmtUsdFull(p.reserveUsd)}</td>
+                                <td className="py-1.5 pr-2 text-right text-slate-300">{share != null ? fmtPct(share, 1) : "—"}</td>
+                                <td className="py-1.5 text-right text-slate-400">{fmtUsdFull(p.volume24hUsd)}</td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
                   {buyShare != null && (
-                    <div className="mt-4">
-                      <p className="mb-1 text-xs text-slate-400">24h buy / sell balance: {fmtPct(buyShare, 1)} buys</p>
+                    <div className="mt-3">
+                      <p className="mb-1 text-xs text-slate-400">Top-pool 24h buy / sell balance: {fmtPct(buyShare, 1)} buys</p>
                       <div className="flex h-3 overflow-hidden rounded">
                         <div className="bg-emerald-500" style={{ width: `${buyShare}%` }} />
                         <div className="bg-red-500" style={{ width: `${100 - buyShare}%` }} />
@@ -972,14 +1323,12 @@ export default function Dashboard() {
                       <p className="mt-1 text-xs text-slate-500">{buys.toLocaleString()} buys vs {sells.toLocaleString()} sells in 24h — {buyShare > 55 ? "buy-dominant" : buyShare < 45 ? "sell-dominant — exit pressure" : "roughly balanced"}.</p>
                     </div>
                   )}
-                  {spark && (
-                    <div className="mt-4">
-                      <p className="mb-1 text-xs text-slate-400">Price — last 24h (hourly closes, CoinGecko OHLCV)</p>
-                      <svg viewBox="0 0 260 64" className="w-full" role="img" aria-label="24h price sparkline">
-                        <path d={spark.d} fill="none" stroke={spark.up ? "#10b981" : "#ef4444"} strokeWidth="2" />
-                      </svg>
-                    </div>
-                  )}
+
+                  <OhlcvChart
+                    ohlcv24h={topPool.ohlcv24h}
+                    ohlcv7d={topPool.ohlcv7d ?? topPool.ohlcv24h}
+                    regime={regime}
+                  />
                 </>
               ) : <p className="text-sm text-slate-400">No pool data returned by CoinGecko for this token.</p>}
             </div>
@@ -1013,9 +1362,22 @@ export default function Dashboard() {
           </section>
 
           {/* Embed + share */}
-          <section className="card mb-6 p-4 sm:p-5">
+          <section id="share" className="card mb-6 p-4 sm:p-5">
             <h2 className="mb-3 text-lg font-bold">Share &amp; embed</h2>
             <div className="flex flex-wrap gap-2">
+              {exit && (
+                <ShareCardButton
+                  symbol={symbol}
+                  mint={mint}
+                  priceUsd={analyze.token.priceUsd}
+                  fdvUsd={analyze.token.fdvUsd}
+                  fetchedAt={fetchedAt}
+                  rows={exit.rows}
+                  probes={exit.probes}
+                  fragility={fragility}
+                  intel={exitIntel}
+                />
+              )}
               <button className="btn btn-primary" onClick={() => copy("report", reportUrl)}>{copied === "report" ? "Link copied ✓" : "Copy report link"}</button>
               <button className="btn" onClick={() => copy("x", xSummary)}>{copied === "x" ? "Summary copied ✓" : "Copy summary for X"}</button>
               <button className="btn" onClick={() => copy("iframe", iframeSnippet)}>{copied === "iframe" ? "Embed code copied ✓" : "Copy embed <iframe>"}</button>
@@ -1030,7 +1392,7 @@ export default function Dashboard() {
           <section className="card mb-6 p-4 sm:p-5 text-sm">
             <h2 className="mb-3 text-lg font-bold">Methodology &amp; sources</h2>
             <ul className="list-disc space-y-1.5 pl-5 text-slate-300">
-              <li>Price, FDV, volume, pools, trades, OHLCV: <b>CoinGecko Onchain API</b> — <span className="mono text-xs">/onchain/networks/solana/tokens/{"{mint}"}</span>, <span className="mono text-xs">…/tokens/{"{mint}"}/pools</span>, <span className="mono text-xs">/onchain/networks/solana/pools/{"{pool}"}</span>, <span className="mono text-xs">…/pools/{"{pool}"}/trades</span>, <span className="mono text-xs">…/pools/{"{pool}"}/ohlcv/hour</span>. Every figure on this page carries the fetch timestamp above. Data older than 120s is flagged stale — refresh for a fresh quote.</li>
+              <li>Price, FDV, volume, multi-pool dispersion, trades, 168h OHLCV, trending pools, and ticker search: <b>CoinGecko Onchain API</b> — <span className="mono text-xs">/onchain/networks/solana/tokens/{"{mint}"}</span>, <span className="mono text-xs">…/tokens/{"{mint}"}/pools</span>, <span className="mono text-xs">/onchain/networks/solana/pools/{"{pool}"}</span>, <span className="mono text-xs">…/trades</span>, <span className="mono text-xs">…/ohlcv/hour</span> (168h), <span className="mono text-xs">…/trending_pools</span>, and <span className="mono text-xs">/onchain/search/pools</span>. Every figure on this page carries the fetch timestamp above. Data older than 120s is flagged stale — refresh for a fresh quote.</li>
               <li>Exit quotes: <b>Jupiter Swap API v2</b> — <span className="mono text-xs">GET /swap/v2/order</span> without a taker (quote-only, transaction: null). No wallet connection, no signing, no on-chain transaction. Quotes are not executed transactions.</li>
               <li>Estimated execution shortfall = (USD sold − USDC received) / USD sold, against the CoinGecko spot reference price at fetch time. Positive = cost; negative = price improvement (the routed quote beat the spot reference). It includes fee + routing + effective price — that is why it is larger than Jupiter&apos;s priceImpactPct, which is shown as reported for transparency.</li>
               <li>Fee: Jupiter&apos;s platform fee is already included in the quote and deducted automatically (Jupiter docs), so the fee shown is informational only and is never subtracted from the amount received. Net proceeds = USDC received (<span className="mono text-xs">totalOutputAmount</span> when present, else <span className="mono text-xs">outAmount</span>).</li>
@@ -1038,7 +1400,7 @@ export default function Dashboard() {
               <li>Exit ladder: bounded live Jupiter probe quotes (grid $250 / $1k / $5k / $25k / $100k, + $200k only if $100k still fits 10%), stopping once shortfall exceeds 10%. Bracketed thresholds get one verification quote at the estimated size. Capped entries are “at least” the largest tested size — not a true maximum. Server cache is 60s; Jupiter keyless requests are serialized at 0.5 RPS (2.1s spacing) with bounded Retry-After/backoff, deduplicated in-flight, and optional <span className="mono text-xs">JUPITER_API_KEY</span> (free key = 1 RPS). This limiter is process-local; it does not coordinate separate serverless instances.</li>
               <li>Comparison: identical USD sizes per token, cheapest token per size, insights computed from the live numbers. Wallet analysis is read-only via Solana RPC <span className="mono text-xs">getTokenAccountsByOwner</span> for classic + Token-2022, then CoinGecko <span className="mono text-xs">tokens/multi</span> batch pricing. Up to 100 mints are priced, up to 10 market holdings quoted; every omitted, unpriced, rate-limited, timed-out, no-route or decimals-conflict holding is disclosed separately and never counted as zero. Existing USDC is counted at nominal value and is not quoted. Native SOL is outside this SPL-token scan.</li>
               <li>Holder concentration prefers CoinGecko <span className="mono text-xs">top_holders</span> (Analyst+, wallet addresses/labels). If unavailable, it falls back to Solana RPC <span className="mono text-xs">getTokenLargestAccounts</span> raw token accounts. Neither is a verified beneficial-ownership breakdown: one owner can control several accounts and program/liquidity-vault accounts may have unknown owners; account concentration can understate owner concentration and is never an upper bound.</li>
-              <li><b>Known limitations:</b> CoinGecko <span className="mono text-xs">top_holders</span> requires Analyst+ and is still Beta; Demo keys get an explicit unavailable reason, not a fabricated list. The pool-only column is a single-pool x·y=k model, not a quote. Locked-liquidity % is the raw CoinGecko field value, shown un-rescaled (its unit is not stated in the docs). Quotes are point-in-time; re-quote before any real trade. No public deployment is part of this local release candidate.</li>
+              <li><b>Known limitations:</b> CoinGecko <span className="mono text-xs">top_holders</span> requires Analyst+ and is still Beta; Demo keys get an explicit unavailable reason, not a fabricated list. The pool-only column and dashed curve are a single-pool x·y=k model, not a quote; slider previews are log-interpolated between live probes until you click Quote live. Locked-liquidity % is the raw CoinGecko field value, shown un-rescaled (its unit is not stated in the docs). Quotes are point-in-time; re-quote before any real trade.</li>
               <li>Not financial advice. ExitReality is an analytics demo built for the CoinGecko × Superteam Long Tail hackathon (Analytics, Data &amp; Media).</li>
             </ul>
           </section>

@@ -7,7 +7,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start -p ${PORT:-3000} -H 0.0.0.0",
-    "test": "node --test tests/math.test.ts tests/regression.test.ts tests/tokens.test.ts tests/wallet.test.ts tests/concentration.test.ts tests/cache.test.ts tests/format.test.ts",
+    "test": "node --test tests/math.test.ts tests/fragility.test.ts tests/regression.test.ts tests/tokens.test.ts tests/wallet.test.ts tests/concentration.test.ts tests/cache.test.ts tests/format.test.ts",
     "test:integration": "node scripts/test-integration.mjs",
     "test:acceptance": "bash scripts/test-acceptance.sh"
   },

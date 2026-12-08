@@ -2,7 +2,7 @@
 // COINGECKO_API_PLAN/COINGECKO_API_BASE. The key is read from
 // process.env.COINGECKO_API_KEY inside Route Handlers and is never sent to
 // the client, never logged, never put in a response body.
-import { rawPoolAddress } from "./tokens";
+import { isValidMint, rawPoolAddress } from "./tokens";
 
 const CG_PLAN = (process.env.COINGECKO_API_PLAN || "pro").toLowerCase();
 const CG_BASE =
@@ -327,4 +327,95 @@ export async function cgGetTopHolders(mint: string, limit = 40): Promise<CgTopHo
     })),
     reason: null,
   };
+}
+
+export interface CgDiscoveredToken {
+  mint: string;
+  symbol: string;
+  name: string;
+  poolName: string;
+  dex: string | null;
+  priceUsd: number | null;
+  reserveUsd: number | null;
+  fdvUsd: number | null;
+  volume24hUsd: number | null;
+  priceChange24hPct: number | null;
+}
+
+const EXCLUDED_DISCOVER_MINTS = new Set([
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC (payout quote asset)
+  "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+  "So11111111111111111111111111111111111111112", // WSOL
+]);
+
+function extractDiscoveredTokens(json: any, limit: number): CgDiscoveredToken[] {
+  const pools = Array.isArray(json?.data) ? json.data : [];
+  const included = new Map<string, any>();
+  if (Array.isArray(json?.included)) {
+    for (const item of json.included) {
+      if (item?.id) included.set(String(item.id), item);
+    }
+  }
+  const byMint = new Map<string, CgDiscoveredToken>();
+  for (const p of pools) {
+    const a = p?.attributes ?? {};
+    const btId = p?.relationships?.base_token?.data?.id;
+    const bt = btId ? included.get(String(btId))?.attributes : null;
+    const mint = bt?.address
+      ? String(bt.address)
+      : typeof btId === "string" && btId.startsWith("solana_")
+      ? btId.slice("solana_".length)
+      : "";
+    if (!mint || EXCLUDED_DISCOVER_MINTS.has(mint) || !isValidMint(mint)) continue;
+    const reserveUsd = num(a.reserve_in_usd);
+    const existing = byMint.get(mint);
+    if (existing && (existing.reserveUsd ?? 0) >= (reserveUsd ?? 0)) continue;
+    const poolName = String(a.name ?? "");
+    const fallbackSym = poolName.split("/")[0]?.trim() || "???";
+    byMint.set(mint, {
+      mint,
+      symbol: bt?.symbol ? String(bt.symbol) : fallbackSym,
+      name: bt?.name ? String(bt.name) : fallbackSym,
+      poolName,
+      dex: dexFromRelationships(p?.relationships) ?? a.dex_id ?? null,
+      priceUsd: num(a.base_token_price_usd),
+      reserveUsd,
+      fdvUsd: num(a.fdv_usd),
+      volume24hUsd: num(a.volume_usd?.h24),
+      priceChange24hPct: num(a.price_change_percentage?.h24),
+    });
+  }
+  return [...byMint.values()].slice(0, limit);
+}
+
+/**
+ * Live trending Solana long-tail pools from CoinGecko Onchain API (Demo + Pro).
+ * GET /onchain/networks/solana/trending_pools?include=base_token,dex&page=1
+ */
+export async function cgGetTrendingPools(limit = 10): Promise<CgDiscoveredToken[]> {
+  const { status, json } = await cgFetch(
+    "/onchain/networks/solana/trending_pools?include=base_token,dex&page=1"
+  );
+  if (status !== 200 || !Array.isArray(json?.data)) {
+    throw new UpstreamError("coingecko", status, `trending pools lookup failed (HTTP ${status})`);
+  }
+  return extractDiscoveredTokens(json, limit);
+}
+
+/**
+ * Live Solana pool/token search by ticker, name, or address (Demo + Pro).
+ * GET /onchain/search/pools?query=...&network=solana&include=base_token,dex&page=1
+ */
+export async function cgSearchPools(query: string, limit = 8): Promise<CgDiscoveredToken[]> {
+  const qs = new URLSearchParams({
+    query,
+    network: "solana",
+    include: "base_token,dex",
+    page: "1",
+  });
+  const { status, json } = await cgFetch(`/onchain/search/pools?${qs.toString()}`);
+  if (status !== 200 || !Array.isArray(json?.data)) {
+    throw new UpstreamError("coingecko", status, `pool search failed (HTTP ${status})`);
+  }
+  return extractDiscoveredTokens(json, limit);
 }
